@@ -1,0 +1,6 @@
+{
+  "name": "Consola Agente",
+  "description": "Plataforma web para enviar prompts a Gemini con acceso a memoria persistente, ejecución de bash shell e invocación de servidores MCP.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
