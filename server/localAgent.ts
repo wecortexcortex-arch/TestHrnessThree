@@ -19,12 +19,14 @@ import {
   type ToolExecutionOptions,
 } from './geminiAgent';
 import { buildAgentHandoffBrief } from '../src/lib/hybridMemory';
+import { CognitiveFailureTracker } from '../src/lib/strategyAdjuster';
 import { buildHostEmbodimentManifest } from './hostEmbodiment';
 import {
   LOCAL_MODEL_CATALOG,
   ensureLocalLlmRunning,
   getLocalLlmEndpoint,
 } from './localLlm';
+import { listLabMemories, readLabGraph } from './labMemoryStore';
 import { enterAgentRun, leaveAgentRun, readHybridGraph } from './memoryGraph';
 import { listMemories } from './storage';
 
@@ -223,6 +225,7 @@ export async function runLocalAgentTurn(params: {
   allowedToolNames?: string[];
   sandboxPolicy?: RoleSandboxPolicy;
   scopedOutputDir?: string;
+  isolatedLabId?: string;
   onSecurityBlock?: ToolExecutionOptions['onSecurityBlock'];
   onDelegate?: ToolExecutionOptions['onDelegate'];
   skipHandoffBrief?: boolean;
@@ -260,6 +263,7 @@ export async function runLocalAgentTurn(params: {
   const { declarations, mcpMap } = buildToolDeclarations({
     ...params.enabledTools,
     allowedToolNames: requestedAllowed,
+    isolatedLabId: params.isolatedLabId,
   });
 
   const wantsAudioVoiceover =
@@ -281,6 +285,7 @@ export async function runLocalAgentTurn(params: {
     'inspect_accessibility_tree',
     'delegate_to_specialist',
     ...(wantsAudioVoiceover ? ['generate_voiceover_tts'] : []),
+    ...(params.isolatedLabId ? ['lab_save_verified_intel'] : []),
     'memory_write',
     'memory_graph_upsert_node',
     'mcp__drive_sys_mcp__web_search',
@@ -313,8 +318,8 @@ export async function runLocalAgentTurn(params: {
   const handoffBrief = params.skipHandoffBrief
     ? ''
     : buildAgentHandoffBrief(
-        readHybridGraph(),
-        listMemories(),
+        params.isolatedLabId ? readLabGraph(params.isolatedLabId) : readHybridGraph(),
+        params.isolatedLabId ? listLabMemories(params.isolatedLabId) : listMemories(),
         params.handoffLimit ?? 5
       );
 
@@ -355,6 +360,7 @@ export async function runLocalAgentTurn(params: {
   messages.push({ role: 'user', content: boundedPrompt });
 
   const traces: ToolExecutionTrace[] = [];
+  const failureTracker = new CognitiveFailureTracker();
   const seenReadSignatures = new Set<string>();
   const readOnlyTools = new Set([
     'list_workspace_files',
@@ -471,6 +477,7 @@ export async function runLocalAgentTurn(params: {
         }),
       });
 
+      let pendingStrategyDirective = '';
       for (const inv of toolInvocations) {
         const traceId = crypto.randomUUID();
         const category = classifyToolCategory(inv.name);
@@ -506,6 +513,7 @@ export async function runLocalAgentTurn(params: {
           : await executeToolCall(inv.name, inv.args, mcpMap, {
               sandboxPolicy: params.sandboxPolicy,
               scopedOutputDir: params.scopedOutputDir,
+              isolatedLabId: params.isolatedLabId,
               onSecurityBlock: params.onSecurityBlock,
               onDelegate: params.onDelegate,
             });
@@ -527,6 +535,24 @@ export async function runLocalAgentTurn(params: {
           data: { trace },
         });
 
+        if (result.ok) {
+          failureTracker.recordSuccess();
+        } else {
+          const pivot = failureTracker.recordFailure({
+            toolName: inv.name,
+            signature: sig,
+            reason: `${result.summary} ${result.output.slice(0, 120)}`,
+            step,
+          });
+          if (pivot.shouldPivot) {
+            pendingStrategyDirective = pivot.directive;
+            params.onEvent({
+              type: 'status',
+              data: { message: pivot.summaryLabel },
+            });
+          }
+        }
+
         let llmToolOutput = result.output;
         if (inv.name === 'run_bash' && llmToolOutput.startsWith('$ ')) {
           const exitMarkerIdx = llmToolOutput.indexOf('\n[stderr]\n');
@@ -546,6 +572,13 @@ export async function runLocalAgentTurn(params: {
           role: 'tool',
           tool_call_id: inv.id,
           content: truncatedOutput,
+        });
+      }
+
+      if (pendingStrategyDirective) {
+        messages.push({
+          role: 'user',
+          content: pendingStrategyDirective,
         });
       }
 

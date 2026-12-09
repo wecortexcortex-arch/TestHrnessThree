@@ -15,11 +15,14 @@ export type WebLlmPresetId =
   | 'web-chatgpt'
   | 'web-custom';
 
+export type WebBrowserEngine = 'auto' | 'chromium' | 'firefox';
+
 export interface WebLlmConfig {
   url: string;
   description: string;
   presetId?: string;
   computerGovernance?: boolean;
+  browserEngine?: WebBrowserEngine;
 }
 
 export type ModelId = LocalModelId | ApiModelPresetId | WebLlmPresetId | (string & {});
@@ -342,6 +345,8 @@ export interface OrgAgentRole {
   knownTools?: KnownRoleTool[];
   playbookMarkdown?: string;
   sensoryProfile?: SensoryModality[];
+  employmentKind?: 'base' | 'temporal';
+  hiredForTaskId?: string;
 }
 
 export interface CommChannel {
@@ -542,6 +547,45 @@ export interface LabTaskLane {
   error?: string;
 }
 
+export interface LabQaArtifactReview {
+  id: string;
+  targetRoleId: string;
+  targetRoleName: string;
+  artifactPath: string;
+  verdict: 'aprobado' | 'correcciones_requeridas';
+  feedback: string;
+  resolved?: boolean;
+  createdAt: string;
+}
+
+export interface LabTaskAttachment {
+  name: string;
+  path: string;
+  sizeBytes?: number;
+  mimeType?: string;
+}
+
+export interface LabTimelineClip {
+  id: string;
+  roleId: string;
+  roleName: string;
+  roleTitle: string;
+  department?: string;
+  reportsToRoleId?: string | null;
+  employmentKind: 'base' | 'temporal';
+  startSec: number;
+  durationSec: number;
+  phaseLabel: string;
+  dependsOnRoleIds?: string[];
+  stageGateLabel?: string;
+  artifactPaths?: string[];
+  qaVerdict?: 'aprobado' | 'correcciones_requeridas' | 'pendiente';
+  qaFeedback?: string;
+  qaContinuous?: boolean;
+  status: LabTaskLaneStatus;
+  colorToken: 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'cyan';
+}
+
 export interface LabTaskRun {
   id: string;
   title: string;
@@ -553,10 +597,28 @@ export interface LabTaskRun {
   status: 'ejecutando' | 'completado' | 'con_observaciones';
   parallelBatchSummary: string;
   lanes: LabTaskLane[];
+  attachments?: LabTaskAttachment[];
+  totalDurationSec?: number;
+  hiredRoles?: OrgAgentRole[];
+  timelineClips?: LabTimelineClip[];
+  qaReviews?: LabQaArtifactReview[];
   generatedSceneIds: string[];
   masterArtifactPaths: string[];
   createdAt: string;
   completedAt?: string;
+}
+
+export interface EmbeddedBrowserState {
+  open: boolean;
+  engine: 'chromium' | 'firefox';
+  url: string;
+  title: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  screenshotDataUrl?: string;
+  lastAction?: string;
+  error?: string;
+  updatedAt: string;
 }
 
 export type RoleSandboxTier =
@@ -758,6 +820,75 @@ export interface LabEnterprise {
   createdAt: string;
   updatedAt: string;
 }
+
+export type LabIntelEntityKind =
+  | 'persona'
+  | 'creador'
+  | 'canal'
+  | 'articulo'
+  | 'video'
+  | 'competidor'
+  | 'organizacion';
+
+export type LabIntelRelationType =
+  | 'autor_de'
+  | 'creador_de'
+  | 'competidor_de'
+  | 'contacto_de'
+  | 'pertenece_a'
+  | 'referenciado_en';
+
+export interface LabIntelEntity {
+  id: string;
+  kind: LabIntelEntityKind;
+  name: string;
+  roleOrCategory?: string;
+  email?: string;
+  phone?: string;
+  channelName?: string;
+  subscribersCount?: string;
+  website?: string;
+  socialHandle?: string;
+  sourceUrl?: string;
+  sourceTitle?: string;
+  notes?: string;
+  verifiedFields: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LabIntelRelation {
+  id: string;
+  fromEntityId: string;
+  toEntityId: string;
+  relationType: LabIntelRelationType;
+  evidenceUrl?: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface LabRoleExpertiseRecord {
+  roleId: string;
+  roleName: string;
+  roleTitle: string;
+  employmentKind: 'base' | 'temporal';
+  experienceLevel: RoleExperienceLevel;
+  xp: number;
+  knownTools: KnownRoleTool[];
+  updatedAt: string;
+}
+
+export interface LabIsolatedMemoryState {
+  labId: string;
+  memories: MemoryEntry[];
+  graph: HybridMemorySnapshot;
+  intelEntities: LabIntelEntity[];
+  intelRelations: LabIntelRelation[];
+  roleExpertise: LabRoleExpertiseRecord[];
+  chatMessages: ChatMessage[];
+  updatedAt: string;
+}
+
 
 
 

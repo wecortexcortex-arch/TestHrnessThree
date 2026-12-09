@@ -7,6 +7,7 @@ import {
   Database,
   ExternalLink,
   FolderOpen,
+  Globe,
   Loader2,
   Mic,
   PlayCircle,
@@ -22,11 +23,19 @@ import {
   appendTranscriptToPrompt,
   normalizeAudioMimeType,
 } from '../lib/agentUtils';
+import {
+  WEB_MODEL_PRESETS,
+  isLocalModelId,
+  isWebModelId,
+  resolveDefaultWebConfigForModel,
+} from '../lib/labEngine';
 import type {
   ChatEmbedMediaItem,
   ChatSession,
   ModelId,
   ToolExecutionTrace,
+  WebBrowserEngine,
+  WebLlmConfig,
 } from '../types';
 import { WorkspaceMediaPreview } from './WorkspaceMediaPreview';
 
@@ -44,6 +53,12 @@ interface HostSystemInfo {
   workspaceFilesCount: number;
 }
 
+interface WebCookiesStatus {
+  configured: boolean;
+  count: number;
+  domains: string[];
+}
+
 interface ChatWorkspaceProps {
   session: ChatSession;
   isRunning: boolean;
@@ -51,6 +66,7 @@ interface ChatWorkspaceProps {
   liveTraces: ToolExecutionTrace[];
   onSendPrompt: (prompt: string) => void;
   onUpdateModel: (model: ModelId) => void;
+  onUpdateWebLlmConfig?: (config: WebLlmConfig) => void;
   onUpdateSystemInstruction: (instruction: string) => void;
 }
 
@@ -337,6 +353,7 @@ export function ChatWorkspace({
   liveTraces,
   onSendPrompt,
   onUpdateModel,
+  onUpdateWebLlmConfig,
   onUpdateSystemInstruction,
 }: ChatWorkspaceProps) {
   const [promptInput, setPromptInput] = useState('');
@@ -345,6 +362,25 @@ export function ChatWorkspace({
   const [cookiesInput, setCookiesInput] = useState('');
   const [cookiesStatusMsg, setCookiesStatusMsg] = useState('');
   const [savingCookies, setSavingCookies] = useState(false);
+  const [webCookiesStatus, setWebCookiesStatus] = useState<WebCookiesStatus | null>(null);
+  const [webCookiesInput, setWebCookiesInput] = useState('');
+  const [webCookiesMsg, setWebCookiesMsg] = useState('');
+  const [savingWebCookies, setSavingWebCookies] = useState(false);
+  const [browserAvailability, setBrowserAvailability] = useState<{
+    chromium: { available: boolean; executablePath?: string; source?: string };
+    firefox: { available: boolean; executablePath?: string; source?: string };
+  } | null>(null);
+  const [installingFirefox, setInstallingFirefox] = useState(false);
+  const [firefoxInstallMsg, setFirefoxInstallMsg] = useState('');
+
+  const initialWebCfg = resolveDefaultWebConfigForModel(session.model, session.webLlmConfig);
+  const [webUrlDraft, setWebUrlDraft] = useState(initialWebCfg.url);
+  const [webDescDraft, setWebDescDraft] = useState(initialWebCfg.description);
+  const [webGovDraft, setWebGovDraft] = useState(initialWebCfg.computerGovernance !== false);
+  const [browserEngineDraft, setBrowserEngineDraft] = useState<WebBrowserEngine>(
+    initialWebCfg.browserEngine || 'auto'
+  );
+
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -358,6 +394,36 @@ export function ChatWorkspace({
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const resolved = resolveDefaultWebConfigForModel(session.model, session.webLlmConfig);
+    setWebUrlDraft(resolved.url);
+    setWebDescDraft(resolved.description);
+    setWebGovDraft(resolved.computerGovernance !== false);
+    setBrowserEngineDraft(resolved.browserEngine || 'auto');
+  }, [
+    session.id,
+    session.model,
+    session.webLlmConfig?.url,
+    session.webLlmConfig?.description,
+    session.webLlmConfig?.computerGovernance,
+    session.webLlmConfig?.browserEngine,
+  ]);
+
+  const commitWebConfig = (override?: Partial<WebLlmConfig>) => {
+    if (!onUpdateWebLlmConfig) return;
+    const nextUrl = (override?.url ?? webUrlDraft).trim() || 'https://www.google.com';
+    const nextDesc = (override?.description ?? webDescDraft).trim() || 'ir a la seccion IA';
+    const nextGov = override?.computerGovernance ?? webGovDraft;
+    const nextEngine = override?.browserEngine ?? browserEngineDraft;
+    onUpdateWebLlmConfig({
+      url: nextUrl,
+      description: nextDesc,
+      presetId: override?.presetId || session.model,
+      computerGovernance: nextGov,
+      browserEngine: nextEngine,
+    });
+  };
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [session.messages.length, liveTraces.length, isRunning]);
 
@@ -369,7 +435,37 @@ export function ChatWorkspace({
         if (data?.host) setHostInfo(data.host as HostSystemInfo);
       })
       .catch(() => {});
+    fetch('/api/system/web-cookies')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.configured === 'boolean') {
+          setWebCookiesStatus(data as WebCookiesStatus);
+        }
+      })
+      .catch(() => {});
+    fetch('/api/system/web-browsers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.browsers) setBrowserAvailability(data.browsers);
+      })
+      .catch(() => {});
   }, [showSystemDrawer]);
+
+  const handleInstallFirefox = async () => {
+    if (installingFirefox) return;
+    setInstallingFirefox(true);
+    setFirefoxInstallMsg('');
+    try {
+      const resp = await fetch('/api/system/web-browsers/install-firefox', { method: 'POST' });
+      const data = await resp.json();
+      if (data?.browsers) setBrowserAvailability(data.browsers);
+      setFirefoxInstallMsg(data?.message || (data?.ok ? 'Firefox instalado.' : 'No se pudo instalar Firefox.'));
+    } catch (err) {
+      setFirefoxInstallMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingFirefox(false);
+    }
+  };
 
   const handleSaveCookies = async () => {
     if (!cookiesInput.trim() || savingCookies) return;
@@ -405,6 +501,51 @@ export function ChatWorkspace({
       setCookiesStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingCookies(false);
+    }
+  };
+
+  const handleSaveWebCookies = async () => {
+    if (!webCookiesInput.trim() || savingWebCookies) return;
+    setSavingWebCookies(true);
+    setWebCookiesMsg('');
+    try {
+      const resp = await fetch('/api/system/web-cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookiesText: webCookiesInput }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setWebCookiesStatus({
+        configured: true,
+        count: Number(data.count || 0),
+        domains: Array.isArray(data.domains) ? data.domains : [],
+      });
+      setWebCookiesInput('');
+      setWebCookiesMsg(`Cookies web guardadas (${data.count || 0}).`);
+    } catch (err) {
+      setWebCookiesMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingWebCookies(false);
+    }
+  };
+
+  const handleClearWebCookies = async () => {
+    setSavingWebCookies(true);
+    setWebCookiesMsg('');
+    try {
+      const resp = await fetch('/api/system/web-cookies', { method: 'DELETE' });
+      const data = await resp.json();
+      setWebCookiesStatus({
+        configured: Boolean(data.configured),
+        count: Number(data.count || 0),
+        domains: Array.isArray(data.domains) ? data.domains : [],
+      });
+      setWebCookiesMsg('Cookies web eliminadas.');
+    } catch (err) {
+      setWebCookiesMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingWebCookies(false);
     }
   };
 
@@ -543,6 +684,9 @@ export function ChatWorkspace({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!promptInput.trim() || isRunning) return;
+    if (isWebModelId(session.model)) {
+      commitWebConfig();
+    }
     onSendPrompt(promptInput.trim());
     setPromptInput('');
   };
@@ -551,6 +695,9 @@ export function ChatWorkspace({
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       if (promptInput.trim() && !isRunning) {
+        if (isWebModelId(session.model)) {
+          commitWebConfig();
+        }
         onSendPrompt(promptInput.trim());
         setPromptInput('');
       }
@@ -568,6 +715,11 @@ export function ChatWorkspace({
 
   const recMinutes = Math.floor(recordingSeconds / 60);
   const recSecs = String(recordingSeconds % 60).padStart(2, '0');
+  const activeExecutionMode: 'api' | 'local' | 'web' = isWebModelId(session.model)
+    ? 'web'
+    : isLocalModelId(session.model)
+      ? 'local'
+      : 'api';
 
   return (
     <div className="flex-1 flex flex-col h-full min-w-0 bg-slate-50">
@@ -581,20 +733,87 @@ export function ChatWorkspace({
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <label htmlFor="model-select" className="text-xs font-medium text-slate-600">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
+          <div
+            role="group"
+            aria-label="Modo de ejecución del modelo"
+            className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200 text-xs shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (activeExecutionMode !== 'api') {
+                  onUpdateModel('gemini-4-hydrogen');
+                }
+              }}
+              aria-pressed={activeExecutionMode === 'api'}
+              className={`px-2 py-1 rounded font-medium transition-colors cursor-pointer ${
+                activeExecutionMode === 'api'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              API
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeExecutionMode !== 'local') {
+                  onUpdateModel('local-qwen3.5-2b-heretic');
+                }
+              }}
+              aria-pressed={activeExecutionMode === 'local'}
+              className={`px-2 py-1 rounded font-medium transition-colors cursor-pointer ${
+                activeExecutionMode === 'local'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Local
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeExecutionMode !== 'web') {
+                  onUpdateModel('web-google-ia');
+                }
+              }}
+              aria-pressed={activeExecutionMode === 'web'}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded font-medium transition-colors cursor-pointer ${
+                activeExecutionMode === 'web'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Globe className="w-3 h-3" aria-hidden="true" />
+              <span>Vía Web</span>
+            </button>
+          </div>
+
+          <label htmlFor="model-select" className="text-xs font-medium text-slate-600 shrink-0">
             Modelo
           </label>
           <select
             id="model-select"
             value={session.model}
             onChange={(e) => onUpdateModel(e.target.value as ModelId)}
-            className="text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md px-2.5 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="min-w-0 max-w-full flex-1 sm:flex-initial text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md px-2.5 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
-            <option value="local-qwen3.5-2b-heretic">Qwen 3.5 2B Heretic (Local)</option>
-            <option value="local-qwen2.5-1.5b">Qwen 2.5 1.5B (Local)</option>
-            <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (IA Studio)</option>
-            <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (IA Studio)</option>
+            <optgroup label="Modelos Locales">
+              <option value="local-qwen3.5-2b-heretic">Qwen 3.5 2B Heretic (Local)</option>
+              <option value="local-qwen2.5-1.5b">Qwen 2.5 1.5B (Local)</option>
+            </optgroup>
+            <optgroup label="Modelos por API">
+              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (IA Studio)</option>
+              <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (IA Studio)</option>
+            </optgroup>
+            <optgroup label="Vía Web (Navegador + Gobernanza PC)">
+              {WEB_MODEL_PRESETS.map((preset) => (
+                <option key={preset.value} value={preset.value}>
+                  {preset.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
 
           <button
@@ -609,6 +828,134 @@ export function ChatWorkspace({
           </button>
         </div>
       </div>
+
+      {isWebModelId(session.model) && (
+        <div className="px-4 md:px-6 py-2.5 bg-slate-50 border-b border-slate-200 space-y-2">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+            <div className="md:col-span-3">
+              <label
+                htmlFor="chat-web-url"
+                className="block text-[11px] font-medium text-slate-700 mb-1"
+              >
+                URL de la página LLM
+              </label>
+              <input
+                id="chat-web-url"
+                type="text"
+                value={webUrlDraft}
+                onChange={(e) => setWebUrlDraft(e.target.value)}
+                onBlur={() => commitWebConfig()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitWebConfig();
+                  }
+                }}
+                placeholder="google.com"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              />
+            </div>
+
+            <div className="md:col-span-4">
+              <label
+                htmlFor="chat-web-description"
+                className="block text-[11px] font-medium text-slate-700 mb-1"
+              >
+                Descripción de navegación en la página
+              </label>
+              <input
+                id="chat-web-description"
+                type="text"
+                value={webDescDraft}
+                onChange={(e) => setWebDescDraft(e.target.value)}
+                onBlur={() => commitWebConfig()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitWebConfig();
+                  }
+                }}
+                placeholder="ir a la seccion IA"
+                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="chat-web-engine"
+                className="block text-[11px] font-medium text-slate-700 mb-1"
+              >
+                Motor navegador
+              </label>
+              <select
+                id="chat-web-engine"
+                value={browserEngineDraft}
+                onChange={(e) => {
+                  const eng = e.target.value as WebBrowserEngine;
+                  setBrowserEngineDraft(eng);
+                  commitWebConfig({ browserEngine: eng });
+                }}
+                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <option value="auto">Auto</option>
+                <option value="chromium">Chromium</option>
+                <option value="firefox">Firefox</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-3 flex items-center justify-between gap-2 pb-1">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={webGovDraft}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setWebGovDraft(checked);
+                    commitWebConfig({ computerGovernance: checked });
+                  }}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>Gobernanza PC</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => commitWebConfig()}
+                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+              >
+                Guardar ruta
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+            <span>Accesos rápidos:</span>
+            {WEB_MODEL_PRESETS.filter((p) => p.value !== 'web-custom').map((preset) => (
+              <button
+                key={preset.value}
+                type="button"
+                onClick={() => {
+                  setWebUrlDraft(preset.defaultUrl);
+                  setWebDescDraft(preset.defaultDescription);
+                  onUpdateModel(preset.value as ModelId);
+                  onUpdateWebLlmConfig?.({
+                    url: preset.defaultUrl,
+                    description: preset.defaultDescription,
+                    presetId: preset.value,
+                    computerGovernance: webGovDraft,
+                    browserEngine: browserEngineDraft,
+                  });
+                }}
+                className="px-2 py-0.5 font-mono text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-300 hover:text-blue-700 cursor-pointer"
+              >
+                {preset.defaultUrl.replace(/^https?:\/\/(www\.)?/, '')}
+              </button>
+            ))}
+            <span className="text-slate-400">
+              · Abre navegador real (Chromium o Firefox humano), sigue la descripción y ejecuta acciones en tu computador.
+            </span>
+          </div>
+        </div>
+      )}
 
       {showSystemDrawer && (
         <div className="px-6 py-3 bg-white border-b border-slate-200 space-y-3">
@@ -689,6 +1036,86 @@ export function ChatWorkspace({
                 <div className="text-[11px] text-slate-700">{cookiesStatusMsg}</div>
               )}
             </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800">
+                Cookies navegador Vía Web ({webCookiesStatus?.configured ? `${webCookiesStatus.count} activas` : 'no configuradas'})
+              </span>
+              {webCookiesStatus?.configured && (
+                <button
+                  type="button"
+                  onClick={handleClearWebCookies}
+                  disabled={savingWebCookies}
+                  className="inline-flex items-center gap-1 text-[11px] text-red-700 hover:text-red-800 font-medium cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                  <span>Eliminar</span>
+                </button>
+              )}
+            </div>
+            {webCookiesStatus?.domains && webCookiesStatus.domains.length > 0 && (
+              <div className="text-[11px] font-mono text-slate-500 truncate">
+                Dominios: {webCookiesStatus.domains.join(', ')}
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                aria-label="Cookies de navegador para modelos Vía Web"
+                value={webCookiesInput}
+                onChange={(e) => setWebCookiesInput(e.target.value)}
+                placeholder="Pega JSON (EditThisCookie/Cookie-Editor) o Netscape cookies.txt para Google/ChatGPT/Gemini"
+                className="flex-1 min-w-0 text-[11px] font-mono px-2.5 py-1.5 rounded border border-slate-200 bg-white text-slate-800"
+              />
+              <button
+                type="button"
+                onClick={handleSaveWebCookies}
+                disabled={!webCookiesInput.trim() || savingWebCookies}
+                className="px-2.5 py-1.5 text-[11px] font-medium rounded bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {savingWebCookies ? 'Guardando...' : 'Guardar'}
+              </button>
+            </div>
+            {webCookiesMsg && (
+              <div className="text-[11px] text-slate-700">{webCookiesMsg}</div>
+            )}
+          </div>
+
+          <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-slate-800">
+                Motores Vía Web disponibles en el servidor
+              </div>
+              <div className="font-mono text-[11px] text-slate-600">
+                Chromium:{' '}
+                {browserAvailability
+                  ? browserAvailability.chromium?.available
+                    ? 'disponible'
+                    : 'no instalado'
+                  : 'verificando...'}{' '}
+                · Firefox:{' '}
+                {browserAvailability
+                  ? browserAvailability.firefox?.available
+                    ? 'disponible'
+                    : 'no instalado en servidor'
+                  : 'verificando...'}
+              </div>
+              {firefoxInstallMsg && (
+                <div className="text-[11px] text-slate-700">{firefoxInstallMsg}</div>
+              )}
+            </div>
+            {browserAvailability && !browserAvailability.firefox?.available && (
+              <button
+                type="button"
+                onClick={handleInstallFirefox}
+                disabled={installingFirefox}
+                className="px-2.5 py-1.5 text-[11px] font-medium rounded bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                {installingFirefox ? 'Instalando Firefox...' : 'Instalar Firefox'}
+              </button>
+            )}
           </div>
         </div>
       )}

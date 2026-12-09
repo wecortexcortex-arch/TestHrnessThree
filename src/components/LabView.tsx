@@ -12,17 +12,23 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { WEB_MODEL_PRESETS } from '../lib/labEngine';
 import type {
   ChannelMessage,
   CognitiveDiagnosticReport,
   LabEnterprise,
+  LabIntelEntityKind,
+  LabIntelRelationType,
+  LabIsolatedMemoryState,
   LabSummaryItem,
   LabTaskRun,
+  LabTimelineClip,
   ModelId,
   StressBenchmarkBlockId,
   StressBenchmarkSuiteReport,
   TacitKnowledgeEntry,
   ToolExecutionTrace,
+  WebLlmConfig,
 } from '../types';
 import { LabMarketAndOrg } from './LabMarketAndOrg';
 import { LabSceneStudio } from './LabSceneStudio';
@@ -42,10 +48,15 @@ interface LabViewProps {
   onSelectLab: (labId: string) => Promise<void>;
   onGenerateLab: (problemStatement: string, evaluatorModel: ModelId) => Promise<void>;
   onCoordinateAudit: () => Promise<string>;
-  onUpdateRoleModel: (roleId: string, model: ModelId) => Promise<void>;
+  onUpdateRoleModel: (
+    roleId: string,
+    model: ModelId,
+    webLlmConfig?: WebLlmConfig
+  ) => Promise<void>;
   onApplyDefaultModel: (
     defaultModel: ModelId,
-    parallelMode: 'paralelo' | 'secuencial'
+    parallelMode: 'paralelo' | 'secuencial',
+    defaultWebLlmConfig?: WebLlmConfig
   ) => Promise<void>;
   onPlanLabTask: (prompt: string, overrideDefaultModel?: ModelId) => Promise<void>;
   onManageTool: (
@@ -65,6 +76,7 @@ interface LabViewProps {
     sceneId: string;
     roleId?: string;
     model?: ModelId;
+    webLlmConfig?: WebLlmConfig;
     extraInstruction?: string;
   }) => Promise<void>;
   onUpdateScene: (
@@ -95,6 +107,66 @@ interface LabViewProps {
   onRespawnTaskRole?: (taskId: string, roleId: string) => Promise<void>;
   onRunCognitiveDiagnostics?: () => Promise<CognitiveDiagnosticReport>;
   onRunStressBenchmarks?: (block?: StressBenchmarkBlockId) => Promise<StressBenchmarkSuiteReport>;
+  isolatedState?: LabIsolatedMemoryState | null;
+  isRunningLabChat?: boolean;
+  liveLabChatStatus?: string;
+  liveLabChatTraces?: ToolExecutionTrace[];
+  onSendLabChat?: (payload: {
+    prompt: string;
+    model?: ModelId;
+    webLlmConfig?: Partial<WebLlmConfig>;
+    roleId?: string;
+  }) => Promise<void>;
+  onClearLabChat?: () => Promise<void>;
+  onSaveLabMemory?: (payload: {
+    key: string;
+    category: string;
+    content: string;
+    tags: string[];
+  }) => Promise<void>;
+  onDeleteLabMemory?: (id: string) => Promise<void>;
+  onSaveLabIntel?: (payload: {
+    id?: string;
+    kind: LabIntelEntityKind;
+    name: string;
+    roleOrCategory?: string;
+    email?: string;
+    phone?: string;
+    channelName?: string;
+    subscribersCount?: string;
+    website?: string;
+    socialHandle?: string;
+    sourceUrl?: string;
+    sourceTitle?: string;
+    notes?: string;
+    autoSearchMissing?: boolean;
+  }) => Promise<{ searchAttempted?: boolean; searchSummary?: string }>;
+  onDeleteLabIntel?: (entityId: string) => Promise<void>;
+  onCreateLabIntelRelation?: (payload: {
+    fromEntityId: string;
+    toEntityId: string;
+    relationType: LabIntelRelationType;
+    note?: string;
+  }) => Promise<void>;
+  onHireTaskRole?: (
+    taskId: string,
+    payload: {
+      name?: string;
+      title: string;
+      specialty?: string;
+      assignedModel?: ModelId;
+      startSec?: number;
+      durationSec?: number;
+    }
+  ) => Promise<void>;
+  onRemoveHiredRole?: (taskId: string, roleId: string) => Promise<void>;
+  onUpdateTimeline?: (
+    taskId: string,
+    payload: {
+      totalDurationSec: number;
+      clips: LabTimelineClip[];
+    }
+  ) => Promise<void>;
 }
 
 type LabSubTab = 'identity' | 'org' | 'tasks' | 'scenes' | 'comms';
@@ -128,6 +200,20 @@ export function LabView({
   onRespawnTaskRole,
   onRunCognitiveDiagnostics,
   onRunStressBenchmarks,
+  isolatedState = null,
+  isRunningLabChat = false,
+  liveLabChatStatus = '',
+  liveLabChatTraces = [],
+  onSendLabChat,
+  onClearLabChat,
+  onSaveLabMemory,
+  onDeleteLabMemory,
+  onSaveLabIntel,
+  onDeleteLabIntel,
+  onCreateLabIntelRelation,
+  onHireTaskRole,
+  onRemoveHiredRole,
+  onUpdateTimeline,
 }: LabViewProps) {
   const [subTab, setSubTab] = useState<LabSubTab>('identity');
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -261,8 +347,8 @@ export function LabView({
       </div>
 
       {/* Sub-navigation bar */}
-      <div className="px-4 sm:px-6 py-2 bg-white border-b border-slate-200 flex items-center justify-between gap-4 overflow-x-auto shrink-0">
-        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+      <div className="px-3 sm:px-6 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg">
           <button
             type="button"
             onClick={() => setSubTab('identity')}
@@ -395,19 +481,33 @@ export function LabView({
           onRespawnTaskRole={onRespawnTaskRole}
           onRunCognitiveDiagnostics={onRunCognitiveDiagnostics}
           onRunStressBenchmarks={onRunStressBenchmarks}
+          onHireTaskRole={onHireTaskRole}
+          onRemoveHiredRole={onRemoveHiredRole}
+          onUpdateTimeline={onUpdateTimeline}
         />
       ) : (
         <LabSceneStudio
           mode={subTab === 'comms' ? 'comms' : 'scenes'}
           lab={lab}
+          isolatedState={isolatedState}
           isExecutingScene={isExecutingScene}
           liveSceneStatus={liveSceneStatus}
           liveSceneTraces={liveSceneTraces}
           lastSceneResponse={lastSceneResponse}
+          isRunningLabChat={isRunningLabChat}
+          liveLabChatStatus={liveLabChatStatus}
+          liveLabChatTraces={liveLabChatTraces}
           onExecuteScene={onExecuteScene}
           onUpdateScene={onUpdateScene}
           onPostChannelMessage={onPostChannelMessage}
           onRecordTacitLearning={onRecordTacitLearning}
+          onSendLabChat={onSendLabChat}
+          onClearLabChat={onClearLabChat}
+          onSaveLabMemory={onSaveLabMemory}
+          onDeleteLabMemory={onDeleteLabMemory}
+          onSaveLabIntel={onSaveLabIntel}
+          onDeleteLabIntel={onDeleteLabIntel}
+          onCreateLabIntelRelation={onCreateLabIntelRelation}
         />
       )}
 
@@ -453,10 +553,21 @@ export function LabView({
                   onChange={(e) => setEvaluatorModel(e.target.value as ModelId)}
                   className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
                 >
-                  <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (API)</option>
-                  <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (API)</option>
-                  <option value="local-qwen3.5-2b-heretic">Qwen 3.5 2B Heretic (Local)</option>
-                  <option value="local-qwen2.5-1.5b">Qwen 2.5 1.5B (Local)</option>
+                  <optgroup label="Por API">
+                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (API)</option>
+                    <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (API)</option>
+                  </optgroup>
+                  <optgroup label="Modelos Locales">
+                    <option value="local-qwen3.5-2b-heretic">Qwen 3.5 2B Heretic (Local)</option>
+                    <option value="local-qwen2.5-1.5b">Qwen 2.5 1.5B (Local)</option>
+                  </optgroup>
+                  <optgroup label="Vía Web (Navegador + Gobernanza PC)">
+                    {WEB_MODEL_PRESETS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
 

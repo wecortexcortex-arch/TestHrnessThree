@@ -16,30 +16,47 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { API_MODEL_PRESETS, LOCAL_MODEL_PRESETS } from '../lib/labEngine';
+import {
+  API_MODEL_PRESETS,
+  LOCAL_MODEL_PRESETS,
+  WEB_MODEL_PRESETS,
+  isWebModelId,
+  resolveDefaultWebConfigForModel,
+} from '../lib/labEngine';
 import type {
   ChannelMessage,
   LabActivityEntry,
   LabActivityKind,
   LabEnterprise,
+  LabIntelEntityKind,
+  LabIntelRelationType,
+  LabIsolatedMemoryState,
   LabSceneStatus,
   ModelId,
   TacitKnowledgeEntry,
   ToolExecutionTrace,
+  WebBrowserEngine,
+  WebLlmConfig,
 } from '../types';
+import { LabWorkspaceConsole } from './LabWorkspaceConsole';
 import { WorkspaceMediaPreview } from './WorkspaceMediaPreview';
 
 interface LabSceneStudioProps {
   mode: 'scenes' | 'comms';
   lab: LabEnterprise;
+  isolatedState?: LabIsolatedMemoryState | null;
   isExecutingScene: boolean;
   liveSceneStatus: string;
   liveSceneTraces: ToolExecutionTrace[];
   lastSceneResponse: string;
+  isRunningLabChat?: boolean;
+  liveLabChatStatus?: string;
+  liveLabChatTraces?: ToolExecutionTrace[];
   onExecuteScene: (payload: {
     sceneId: string;
     roleId?: string;
     model?: ModelId;
+    webLlmConfig?: WebLlmConfig;
     extraInstruction?: string;
   }) => Promise<void>;
   onUpdateScene: (
@@ -66,6 +83,43 @@ interface LabSceneStudioProps {
     learning: string;
     mitigationOrReuse: string;
   }) => Promise<void>;
+  onSendLabChat?: (payload: {
+    prompt: string;
+    model?: ModelId;
+    webLlmConfig?: Partial<WebLlmConfig>;
+    roleId?: string;
+  }) => Promise<void>;
+  onClearLabChat?: () => Promise<void>;
+  onSaveLabMemory?: (payload: {
+    key: string;
+    category: string;
+    content: string;
+    tags: string[];
+  }) => Promise<void>;
+  onDeleteLabMemory?: (id: string) => Promise<void>;
+  onSaveLabIntel?: (payload: {
+    id?: string;
+    kind: LabIntelEntityKind;
+    name: string;
+    roleOrCategory?: string;
+    email?: string;
+    phone?: string;
+    channelName?: string;
+    subscribersCount?: string;
+    website?: string;
+    socialHandle?: string;
+    sourceUrl?: string;
+    sourceTitle?: string;
+    notes?: string;
+    autoSearchMissing?: boolean;
+  }) => Promise<{ searchAttempted?: boolean; searchSummary?: string }>;
+  onDeleteLabIntel?: (entityId: string) => Promise<void>;
+  onCreateLabIntelRelation?: (payload: {
+    fromEntityId: string;
+    toEntityId: string;
+    relationType: LabIntelRelationType;
+    note?: string;
+  }) => Promise<void>;
 }
 
 function getSceneStatusMeta(status: LabSceneStatus): {
@@ -89,14 +143,25 @@ function getSceneStatusMeta(status: LabSceneStatus): {
 export function LabSceneStudio({
   mode,
   lab,
+  isolatedState = null,
   isExecutingScene,
   liveSceneStatus,
   liveSceneTraces,
   lastSceneResponse,
+  isRunningLabChat = false,
+  liveLabChatStatus = '',
+  liveLabChatTraces = [],
   onExecuteScene,
   onUpdateScene,
   onPostChannelMessage,
   onRecordTacitLearning,
+  onSendLabChat,
+  onClearLabChat,
+  onSaveLabMemory,
+  onDeleteLabMemory,
+  onSaveLabIntel,
+  onDeleteLabIntel,
+  onCreateLabIntelRelation,
 }: LabSceneStudioProps) {
   const [selectedSceneId, setSelectedSceneId] = useState<string>(
     lab.scenes[0]?.id || ''
@@ -119,6 +184,10 @@ export function LabSceneStudio({
   const [humanNotesDraft, setHumanNotesDraft] = useState('');
   const [extraInstruction, setExtraInstruction] = useState('');
   const [modelOverride, setModelOverride] = useState<ModelId>('gemini-4-hydrogen');
+  const [sceneWebUrl, setSceneWebUrl] = useState('https://www.google.com');
+  const [sceneWebDesc, setSceneWebDesc] = useState('ir a la seccion IA');
+  const [sceneWebGov, setSceneWebGov] = useState(true);
+  const [sceneWebEngine, setSceneWebEngine] = useState<WebBrowserEngine>('auto');
   const [savingScene, setSavingScene] = useState(false);
 
   // Channels, Unified Activity Chat & Tacit sub-view state
@@ -186,8 +255,23 @@ export function LabSceneStudio({
     setSpecDraft(selectedScene.cameraAnd3dSpec);
     setScriptDraft(selectedScene.narrationScript);
     setHumanNotesDraft(selectedScene.humanAssignment.notes);
-    setModelOverride(assignedRole?.assignedModel || 'gemini-4-hydrogen');
-  }, [selectedScene?.id, selectedScene?.updatedAt, assignedRole?.assignedModel]);
+    const nextModel = assignedRole?.assignedModel || 'gemini-4-hydrogen';
+    setModelOverride(nextModel);
+    const resolvedWeb = resolveDefaultWebConfigForModel(
+      nextModel,
+      assignedRole?.webLlmConfig || lab.defaultWebLlmConfig
+    );
+    setSceneWebUrl(resolvedWeb.url);
+    setSceneWebDesc(resolvedWeb.description);
+    setSceneWebGov(resolvedWeb.computerGovernance !== false);
+    setSceneWebEngine(resolvedWeb.browserEngine || 'auto');
+  }, [
+    selectedScene?.id,
+    selectedScene?.updatedAt,
+    assignedRole?.assignedModel,
+    assignedRole?.webLlmConfig,
+    lab.defaultWebLlmConfig,
+  ]);
 
   const handleSaveSpecs = async () => {
     if (!selectedScene) return;
@@ -228,6 +312,17 @@ export function LabSceneStudio({
       sceneId: selectedScene.id,
       roleId: selectedScene.assignedRoleId,
       model: modelOverride,
+      ...(isWebModelId(modelOverride)
+        ? {
+            webLlmConfig: {
+              url: sceneWebUrl.trim() || 'https://www.google.com',
+              description: sceneWebDesc.trim() || 'ir a la seccion IA',
+              presetId: modelOverride,
+              computerGovernance: sceneWebGov,
+              browserEngine: sceneWebEngine,
+            },
+          }
+        : {}),
       extraInstruction: extraInstruction.trim() || undefined,
     });
     setExtraInstruction('');
@@ -357,7 +452,15 @@ export function LabSceneStudio({
                     <select
                       aria-label="Modelo para ejecutar esta escena"
                       value={modelOverride}
-                      onChange={(e) => setModelOverride(e.target.value as ModelId)}
+                      onChange={(e) => {
+                        const nextModel = e.target.value as ModelId;
+                        setModelOverride(nextModel);
+                        if (isWebModelId(nextModel)) {
+                          const cfg = resolveDefaultWebConfigForModel(nextModel);
+                          setSceneWebUrl(cfg.url);
+                          setSceneWebDesc(cfg.description);
+                        }
+                      }}
                       className="px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
                     >
                       <optgroup label="Por API">
@@ -369,6 +472,13 @@ export function LabSceneStudio({
                       </optgroup>
                       <optgroup label="Modelos Locales">
                         {LOCAL_MODEL_PRESETS.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Vía Web (Navegador + PC)">
+                        {WEB_MODEL_PRESETS.map((m) => (
                           <option key={m.value} value={m.value}>
                             {m.label}
                           </option>
@@ -394,6 +504,63 @@ export function LabSceneStudio({
                     </button>
                   </div>
                 </div>
+
+                {isWebModelId(modelOverride) && (
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                    <div className="md:col-span-3">
+                      <label htmlFor="scene-web-url" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        URL página LLM
+                      </label>
+                      <input
+                        id="scene-web-url"
+                        type="text"
+                        value={sceneWebUrl}
+                        onChange={(e) => setSceneWebUrl(e.target.value)}
+                        placeholder="google.com"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-4">
+                      <label htmlFor="scene-web-desc" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Descripción de navegación
+                      </label>
+                      <input
+                        id="scene-web-desc"
+                        type="text"
+                        value={sceneWebDesc}
+                        onChange={(e) => setSceneWebDesc(e.target.value)}
+                        placeholder="ir a la seccion IA"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label htmlFor="scene-web-engine" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Motor
+                      </label>
+                      <select
+                        id="scene-web-engine"
+                        value={sceneWebEngine}
+                        onChange={(e) => setSceneWebEngine(e.target.value as WebBrowserEngine)}
+                        className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      >
+                        <option value="auto">Auto</option>
+                        <option value="chromium">Chromium</option>
+                        <option value="firefox">Firefox</option>
+                      </select>
+                    </div>
+                    <div className="md:col-span-3 flex items-end pb-1">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={sceneWebGov}
+                          onChange={(e) => setSceneWebGov(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                        <span>Gobernanza PC</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
 
                 {/* Live SSE Execution Traces */}
                 {(isExecutingScene || liveSceneTraces.length > 0 || lastSceneResponse) && (
@@ -675,7 +842,21 @@ export function LabSceneStudio({
   };
 
   return (
-    <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
+    <LabWorkspaceConsole
+      lab={lab}
+      isolatedState={isolatedState}
+      isRunningLabChat={isRunningLabChat}
+      liveLabChatStatus={liveLabChatStatus}
+      liveLabChatTraces={liveLabChatTraces}
+      onSendLabChat={onSendLabChat}
+      onClearLabChat={onClearLabChat}
+      onSaveLabMemory={onSaveLabMemory}
+      onDeleteLabMemory={onDeleteLabMemory}
+      onSaveLabIntel={onSaveLabIntel}
+      onDeleteLabIntel={onDeleteLabIntel}
+      onCreateLabIntelRelation={onCreateLabIntelRelation}
+    >
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
       {/* Left: Unified Lab Chat & Full Observability Feed */}
       <section className="lg:flex-1 lg:overflow-y-auto p-4 sm:p-6 space-y-4 border-b lg:border-b-0 lg:border-r border-slate-200">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -993,6 +1174,7 @@ export function LabSceneStudio({
           ))}
         </div>
       </aside>
-    </div>
+      </div>
+    </LabWorkspaceConsole>
   );
 }

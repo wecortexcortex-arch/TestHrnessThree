@@ -6,6 +6,7 @@ import { McpServersView } from './components/McpServersView';
 import { MemoryView } from './components/MemoryView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { isWebModelId, resolveDefaultWebConfigForModel } from './lib/labEngine';
 import type {
   BashExecutionResult,
   ChannelMessage,
@@ -15,8 +16,12 @@ import type {
   DreamEngineStatus,
   HybridMemorySnapshot,
   LabEnterprise,
+  LabIntelEntityKind,
+  LabIntelRelationType,
+  LabIsolatedMemoryState,
   LabSummaryItem,
   LabTaskRun,
+  LabTimelineClip,
   McpServerStatus,
   McpTransportType,
   MemoryEntry,
@@ -29,6 +34,7 @@ import type {
   TemporalNodeState,
   ToolExecutionTrace,
   ViewTab,
+  WebLlmConfig,
   WorkspaceFileItem,
 } from './types';
 
@@ -45,6 +51,7 @@ export default function App() {
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const [lab, setLab] = useState<LabEnterprise | null>(null);
   const [labs, setLabs] = useState<LabSummaryItem[]>([]);
+  const [labWorkspaceState, setLabWorkspaceState] = useState<LabIsolatedMemoryState | null>(null);
   const [loadingInitial, setLoadingInitial] = useState(true);
 
   const [isRunningPrompt, setIsRunningPrompt] = useState(false);
@@ -62,6 +69,9 @@ export default function App() {
   const [liveTaskTracesByRole, setLiveTaskTracesByRole] = useState<
     Record<string, ToolExecutionTrace[]>
   >({});
+  const [isRunningLabChat, setIsRunningLabChat] = useState(false);
+  const [liveLabChatStatus, setLiveLabChatStatus] = useState('');
+  const [liveLabChatTraces, setLiveLabChatTraces] = useState<ToolExecutionTrace[]>([]);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -110,6 +120,7 @@ export default function App() {
         const d = await labRes.json();
         setLab(d.lab || null);
         setLabs(d.labs || []);
+        if (d.isolatedState) setLabWorkspaceState(d.isolatedState);
       }
     } finally {
       setLoadingInitial(false);
@@ -151,7 +162,9 @@ export default function App() {
   };
 
   const updateActiveSessionConfig = async (
-    patch: Partial<Pick<ChatSession, 'model' | 'systemInstruction' | 'enabledTools'>>
+    patch: Partial<
+      Pick<ChatSession, 'model' | 'webLlmConfig' | 'systemInstruction' | 'enabledTools'>
+    >
   ) => {
     if (!activeSession) return;
     setSessions((prev) =>
@@ -202,6 +215,7 @@ export default function App() {
           sessionId: activeSession.id,
           prompt,
           model: activeSession.model,
+          webLlmConfig: activeSession.webLlmConfig,
           systemInstruction: activeSession.systemInstruction,
           enabledTools: activeSession.enabledTools,
         }),
@@ -511,6 +525,7 @@ export default function App() {
     if (!res.ok) throw new Error(data.error || 'No se pudo cambiar de laboratorio');
     if (data.lab) setLab(data.lab);
     if (data.labs) setLabs(data.labs);
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
     setLiveTask(null);
     setLiveTaskTracesByRole({});
   };
@@ -525,6 +540,7 @@ export default function App() {
     if (!res.ok) throw new Error(data.error || 'No se pudo generar el laboratorio');
     if (data.lab) setLab(data.lab);
     if (data.labs) setLabs(data.labs);
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
     if (data.hybridMemory) setHybridMemory(data.hybridMemory);
     if (data.dreamStatus) setDreamStatus(data.dreamStatus);
     setLiveTask(null);
@@ -541,11 +557,15 @@ export default function App() {
     return data.auditSummary || 'Auditoría completada.';
   };
 
-  const handleUpdateLabRoleModel = async (roleId: string, assignedModel: ModelId) => {
+  const handleUpdateLabRoleModel = async (
+    roleId: string,
+    assignedModel: ModelId,
+    webLlmConfig?: WebLlmConfig
+  ) => {
     const res = await fetch(`/api/lab/roles/${encodeURIComponent(roleId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignedModel }),
+      body: JSON.stringify({ assignedModel, webLlmConfig }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'No se pudo actualizar el rol');
@@ -555,12 +575,13 @@ export default function App() {
 
   const handleApplyDefaultModel = async (
     defaultModel: ModelId,
-    parallelMode: 'paralelo' | 'secuencial'
+    parallelMode: 'paralelo' | 'secuencial',
+    defaultWebLlmConfig?: WebLlmConfig
   ) => {
     const res = await fetch('/api/lab/default-model', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ defaultModel, parallelMode }),
+      body: JSON.stringify({ defaultModel, parallelMode, defaultWebLlmConfig }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'No se pudo aplicar el modelo por defecto');
@@ -659,6 +680,7 @@ export default function App() {
             if (evData.lab) setLab(evData.lab);
             if (evData.labs) setLabs(evData.labs);
             if (evData.task) setLiveTask(evData.task);
+            if (evData.isolatedState) setLabWorkspaceState(evData.isolatedState);
             if (evData.hybridMemory) setHybridMemory(evData.hybridMemory);
             if (evData.dreamStatus) setDreamStatus(evData.dreamStatus);
             if (evData.files) setWorkspaceFiles(evData.files);
@@ -702,6 +724,7 @@ export default function App() {
     sceneId: string;
     roleId?: string;
     model?: ModelId;
+    webLlmConfig?: WebLlmConfig;
     extraInstruction?: string;
   }) => {
     if (isExecutingScene) return;
@@ -718,6 +741,7 @@ export default function App() {
           body: JSON.stringify({
             roleId: payload.roleId,
             model: payload.model,
+            webLlmConfig: payload.webLlmConfig,
             extraInstruction: payload.extraInstruction,
           }),
         }
@@ -756,6 +780,7 @@ export default function App() {
             );
           } else if (eventName === 'done') {
             if (evData.lab) setLab(evData.lab);
+            if (evData.isolatedState) setLabWorkspaceState(evData.isolatedState);
             if (evData.hybridMemory) setHybridMemory(evData.hybridMemory);
             if (evData.dreamStatus) setDreamStatus(evData.dreamStatus);
             if (evData.files) setWorkspaceFiles(evData.files);
@@ -910,6 +935,213 @@ export default function App() {
     return data.report as StressBenchmarkSuiteReport;
   };
 
+  const handleSendLabChat = async (payload: {
+    prompt: string;
+    model?: ModelId;
+    webLlmConfig?: Partial<WebLlmConfig>;
+    roleId?: string;
+  }) => {
+    if (isRunningLabChat) return;
+    setIsRunningLabChat(true);
+    setLiveLabChatStatus('Ejecutando en la memoria aislada del laboratorio...');
+    setLiveLabChatTraces([]);
+    try {
+      const res = await fetch('/api/lab/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          enabledTools: activeSession?.enabledTools || { bash: true, memory: true, mcp: true },
+        }),
+      });
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ error: 'Error de red' }));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          let dataStr = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const evData = JSON.parse(dataStr);
+          if (eventName === 'status') {
+            setLiveLabChatStatus(evData.message || '');
+          } else if (eventName === 'tool_start') {
+            setLiveLabChatTraces((prev) => [...prev, evData.trace]);
+          } else if (eventName === 'tool_result') {
+            setLiveLabChatTraces((prev) =>
+              prev.map((t) => (t.id === evData.trace.id ? evData.trace : t))
+            );
+          } else if (eventName === 'done') {
+            if (evData.lab) setLab(evData.lab);
+            if (evData.isolatedState) setLabWorkspaceState(evData.isolatedState);
+            if (evData.files) setWorkspaceFiles(evData.files);
+          } else if (eventName === 'error') {
+            throw new Error(evData.error || 'Error en chat del laboratorio');
+          }
+        }
+      }
+    } finally {
+      setIsRunningLabChat(false);
+      setLiveLabChatStatus('');
+    }
+  };
+
+  const handleClearLabChat = async () => {
+    const res = await fetch('/api/lab/chat', { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo limpiar chat del laboratorio');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleSaveLabMemory = async (payload: {
+    key: string;
+    category: string;
+    content: string;
+    tags: string[];
+  }) => {
+    const res = await fetch('/api/lab/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo guardar memoria del laboratorio');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleDeleteLabMemory = async (id: string) => {
+    const res = await fetch(`/api/lab/memories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo eliminar memoria del laboratorio');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleSaveLabIntel = async (payload: {
+    id?: string;
+    kind: LabIntelEntityKind;
+    name: string;
+    roleOrCategory?: string;
+    email?: string;
+    phone?: string;
+    channelName?: string;
+    subscribersCount?: string;
+    website?: string;
+    socialHandle?: string;
+    sourceUrl?: string;
+    sourceTitle?: string;
+    notes?: string;
+    autoSearchMissing?: boolean;
+  }) => {
+    const res = await fetch('/api/lab/intel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo guardar en el CRM del laboratorio');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+    return {
+      searchAttempted: Boolean(data.searchAttempted),
+      searchSummary: typeof data.searchSummary === 'string' ? data.searchSummary : undefined,
+    };
+  };
+
+  const handleDeleteLabIntel = async (entityId: string) => {
+    const res = await fetch(`/api/lab/intel/${encodeURIComponent(entityId)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo eliminar registro CRM');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleCreateLabIntelRelation = async (payload: {
+    fromEntityId: string;
+    toEntityId: string;
+    relationType: LabIntelRelationType;
+    note?: string;
+  }) => {
+    const res = await fetch('/api/lab/intel/relations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo crear relación CRM');
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleHireTaskRole = async (
+    taskId: string,
+    payload: {
+      name?: string;
+      title: string;
+      specialty?: string;
+      assignedModel?: ModelId;
+      startSec?: number;
+      durationSec?: number;
+    }
+  ) => {
+    const res = await fetch(`/api/lab/tasks/${encodeURIComponent(taskId)}/hire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo contratar rol temporal');
+    if (data.lab) setLab(data.lab);
+    if (data.task) setLiveTask((prev) => (prev && prev.id === data.task.id ? data.task : prev));
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleRemoveTaskHiredRole = async (taskId: string, roleId: string) => {
+    const res = await fetch(
+      `/api/lab/tasks/${encodeURIComponent(taskId)}/hire/${encodeURIComponent(roleId)}`,
+      { method: 'DELETE' }
+    );
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo retirar rol temporal');
+    if (data.lab) setLab(data.lab);
+    if (data.task) setLiveTask((prev) => (prev && prev.id === data.task.id ? data.task : prev));
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
+  const handleUpdateTaskTimeline = async (
+    taskId: string,
+    payload: {
+      totalDurationSec: number;
+      clips: LabTimelineClip[];
+    }
+  ) => {
+    const res = await fetch(`/api/lab/tasks/${encodeURIComponent(taskId)}/timeline`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo actualizar la línea de tiempo');
+    if (data.lab) setLab(data.lab);
+    if (data.task) setLiveTask((prev) => (prev && prev.id === data.task.id ? data.task : prev));
+    if (data.isolatedState) setLabWorkspaceState(data.isolatedState);
+  };
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
@@ -953,7 +1185,22 @@ export default function App() {
               liveStatus={liveStatus}
               liveTraces={liveTraces}
               onSendPrompt={handleSendPrompt}
-              onUpdateModel={(model: ModelId) => updateActiveSessionConfig({ model })}
+              onUpdateModel={(model: ModelId) =>
+                updateActiveSessionConfig(
+                  isWebModelId(model)
+                    ? {
+                        model,
+                        webLlmConfig: resolveDefaultWebConfigForModel(
+                          model,
+                          activeSession.webLlmConfig
+                        ),
+                      }
+                    : { model }
+                )
+              }
+              onUpdateWebLlmConfig={(webLlmConfig: WebLlmConfig) =>
+                updateActiveSessionConfig({ webLlmConfig })
+              }
               onUpdateSystemInstruction={(systemInstruction: string) =>
                 updateActiveSessionConfig({ systemInstruction })
               }
@@ -962,6 +1209,7 @@ export default function App() {
             <LabView
               lab={lab}
               labs={labs}
+              isolatedState={labWorkspaceState}
               isExecutingScene={isExecutingScene}
               liveSceneStatus={liveSceneStatus}
               liveSceneTraces={liveSceneTraces}
@@ -970,6 +1218,9 @@ export default function App() {
               liveTask={liveTask}
               liveTaskStatus={liveTaskStatus}
               liveTaskTracesByRole={liveTaskTracesByRole}
+              isRunningLabChat={isRunningLabChat}
+              liveLabChatStatus={liveLabChatStatus}
+              liveLabChatTraces={liveLabChatTraces}
               onSelectLab={handleSelectLab}
               onGenerateLab={handleGenerateLab}
               onCoordinateAudit={handleCoordinateAudit}
@@ -988,6 +1239,16 @@ export default function App() {
               onRespawnTaskRole={handleRespawnTaskRole}
               onRunCognitiveDiagnostics={handleRunCognitiveDiagnostics}
               onRunStressBenchmarks={handleRunStressBenchmarks}
+              onSendLabChat={handleSendLabChat}
+              onClearLabChat={handleClearLabChat}
+              onSaveLabMemory={handleSaveLabMemory}
+              onDeleteLabMemory={handleDeleteLabMemory}
+              onSaveLabIntel={handleSaveLabIntel}
+              onDeleteLabIntel={handleDeleteLabIntel}
+              onCreateLabIntelRelation={handleCreateLabIntelRelation}
+              onHireTaskRole={handleHireTaskRole}
+              onRemoveHiredRole={handleRemoveTaskHiredRole}
+              onUpdateTimeline={handleUpdateTaskTimeline}
             />
           ) : activeTab === 'bash' ? (
             <BashTerminalView

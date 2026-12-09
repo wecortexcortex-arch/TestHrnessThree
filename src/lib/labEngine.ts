@@ -66,6 +66,7 @@ export const DEFAULT_WEB_LLM_CONFIG: WebLlmConfig = {
   description: 'ir a la seccion IA',
   presetId: 'web-google-ia',
   computerGovernance: true,
+  browserEngine: 'auto',
 };
 
 export function isLocalModelId(modelId: string | undefined): boolean {
@@ -92,11 +93,18 @@ export function resolveDefaultWebConfigForModel(
     typeof existing?.description === 'string' && existing.description.trim()
       ? existing.description.trim()
       : preset?.defaultDescription || DEFAULT_WEB_LLM_CONFIG.description;
+  const browserEngine =
+    existing?.browserEngine === 'firefox' ||
+    existing?.browserEngine === 'chromium' ||
+    existing?.browserEngine === 'auto'
+      ? existing.browserEngine
+      : 'auto';
   return {
     url,
     description,
     presetId: existing?.presetId || preset?.value || modelId || 'web-custom',
     computerGovernance: existing?.computerGovernance !== false,
+    browserEngine,
   };
 }
 
@@ -316,6 +324,7 @@ export function deriveTaskArchitectureBlueprint(params: {
         validationCriteria: ['Entregable único verificado en disco'],
         status: 'listo',
         deliverablesCount: 0,
+        employmentKind: 'base',
       },
       {
         id: 'role_arquitecta_3d',
@@ -333,6 +342,7 @@ export function deriveTaskArchitectureBlueprint(params: {
         validationCriteria: ['Archivo final existente y no vacío'],
         status: 'listo',
         deliverablesCount: 0,
+        employmentKind: 'base',
       },
       {
         id: 'role_qa_tacito',
@@ -350,6 +360,7 @@ export function deriveTaskArchitectureBlueprint(params: {
         validationCriteria: ['Cero errores en salida y registro en memoria'],
         status: 'listo',
         deliverablesCount: 0,
+        employmentKind: 'base',
       },
     ];
     const channels: CommChannel[] = [
@@ -434,6 +445,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
     {
       id: 'role_mercado_sentimiento',
@@ -459,6 +471,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
     {
       id: 'role_arquitecta_3d',
@@ -485,6 +498,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
     {
       id: 'role_pipeline_qwen',
@@ -508,6 +522,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
     {
       id: 'role_voz_audio',
@@ -531,6 +546,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
     {
       id: 'role_qa_tacito',
@@ -554,6 +570,7 @@ export function deriveTaskArchitectureBlueprint(params: {
       ],
       status: 'listo',
       deliverablesCount: 0,
+      employmentKind: 'base',
     },
   ];
 
@@ -1169,11 +1186,17 @@ export function buildTaskSubtasksForOrg(params: {
       .flatMap((w) => w.roles)
       .find((r) => r.id === role.id);
 
+    const resolvedModel = assignedRoleFromWave?.assignedModel || role.assignedModel;
+    const resolvedWebConfig = isWebModelId(resolvedModel)
+      ? resolveDefaultWebConfigForModel(resolvedModel, role.webLlmConfig)
+      : undefined;
+
     return {
       roleId: role.id,
       roleName: role.name,
       roleTitle: role.title,
-      assignedModel: assignedRoleFromWave?.assignedModel || role.assignedModel,
+      assignedModel: resolvedModel,
+      ...(resolvedWebConfig ? { webLlmConfig: resolvedWebConfig } : {}),
       waveIndex: waveByRoleId.get(role.id) ?? 0,
       subtaskTitle,
       objective,

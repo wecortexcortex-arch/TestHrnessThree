@@ -154,18 +154,25 @@ test('sandbox policies restrict app_patch_source to orchestrator/workspace_sandb
   assert.equal(devAuth.allowed, true);
 });
 
-test('buildHostEmbodimentManifest informs LLM of app residence, chat semantics, and computer hardware', () => {
+test('buildHostEmbodimentManifest informs LLM of app residence, OS/WM, chat semantics, and computer hardware', () => {
   const full = buildHostEmbodimentManifest({ compact: false });
   assert.ok(full.includes('Consola Agente'));
   assert.ok(full.includes('present_media_in_chat'));
   assert.ok(full.includes('host_system_control'));
+  assert.ok(full.includes('Gestor de ventanas'));
   assert.ok(full.includes('RAM'));
   assert.ok(full.includes('./workspace'));
 
   const compact = buildHostEmbodimentManifest({ compact: true });
   assert.ok(compact.includes('ChatWorkspace.tsx'));
   assert.ok(compact.includes('present_media_in_chat'));
+  assert.ok(compact.includes('Gestor de ventanas'));
   assert.ok(compact.includes('RAM'));
+
+  const webBrief = buildHostEmbodimentManifest({ webBrief: true });
+  assert.ok(webBrief.includes('Consola Agente'));
+  assert.ok(webBrief.includes('Gestor de ventanas'));
+  assert.ok(webBrief.includes('./workspace'));
 });
 
 test('extractYouTubeVideoId parses watch, short, embed, and shorts URLs cleanly', () => {

@@ -9,7 +9,9 @@ import {
   deriveTaskArchitectureBlueprint,
   evaluateTaskComplexity,
   isLocalModelId,
+  isWebModelId,
   planParallelExecutionWaves,
+  resolveDefaultWebConfigForModel,
   validateSceneDeliverable,
 } from '../src/lib/labEngine';
 import {
@@ -19,24 +21,37 @@ import {
   formatHandoffInboxForAgent,
   resolveRoleSandboxPolicy,
 } from '../src/lib/cognitiveHarness';
+import {
+  buildCapCutTimelineForTask,
+  createTemporaryTaskRole,
+  extractVerifiedSourceContacts,
+  normalizeTimelineClip,
+} from '../src/lib/labTimeline';
 import type {
   AudienceCommentInsight,
   ChannelMessage,
+  ChatMessage,
   CommChannel,
   LabActivityEntry,
   LabComputerResources,
   LabEnterprise,
   LabExternalTool,
+  LabIntelEntity,
+  LabIntelEntityKind,
+  LabIntelRelationType,
+  LabIsolatedMemoryState,
   LabScene,
   LabSummaryItem,
   LabTaskLane,
   LabTaskRun,
+  LabTimelineClip,
   LocalModelId,
   MarketInsight,
   ModelId,
   OrgAgentRole,
   TacitKnowledgeEntry,
   ToolExecutionTrace,
+  WebLlmConfig,
 } from '../src/types';
 import { buildAndPersistCodigoCosmosLab } from './codigoCosmosBuilder';
 import { runBashCommand } from './bashRunner';
@@ -50,7 +65,21 @@ import {
   recordDelegationOrder,
 } from './centralBoard';
 import { runGeminiAgentTurn, type AgentEvent } from './geminiAgent';
+import {
+  addLabIntelRelation,
+  appendLabChatMessage,
+  buildLabIsolatedPromptContext,
+  getLabIsolatedState,
+  mutateLabGraphEdge,
+  mutateLabGraphNode,
+  readLabGraph,
+  recordLabRoleToolUsage,
+  upsertLabIntelEntity,
+  upsertLabMemory,
+} from './labMemoryStore';
 import { runLocalAgentTurn } from './localAgent';
+import { runWebLlmAgentTurn } from './webLlmAgent';
+import { callMcpTool } from './mcpManager';
 import {
   DEFAULT_LOCAL_MODEL_ID,
   ensureLocalLlmRunning,
@@ -59,8 +88,6 @@ import {
 } from './localLlm';
 import {
   listWorkspaceArtifactNames,
-  mutateTemporalEdge,
-  mutateTemporalNode,
   readHybridGraph,
   recordSystemActivity,
 } from './memoryGraph';
@@ -70,7 +97,7 @@ import {
   loadOrInitializeRoleEvolution,
   saveRolePlaybookMarkdown,
 } from './roleEvolution';
-import { AGENT_DATA_DIR, WORKSPACE_DIR, ensureDirectories, upsertMemory } from './storage';
+import { AGENT_DATA_DIR, WORKSPACE_DIR, ensureDirectories } from './storage';
 import { cleanTempRenderCache, collectComputerResources } from './systemTelemetry';
 import { generateVoiceoverFile } from './ttsGenerator';
 import { gatherLiveMarketAndSentimentResearch, type LiveResearchPack } from './webResearch';
@@ -81,7 +108,10 @@ const LABS_DIR = path.join(AGENT_DATA_DIR, 'labs');
 let labWriteQueue: Promise<unknown> = Promise.resolve();
 
 function attachBoardAndEvolution(lab: LabEnterprise): LabEnterprise {
-  const hydratedOrg = hydrateOrgChartEvolution(lab.id, lab.orgChart);
+  const hydratedOrg = hydrateOrgChartEvolution(lab.id, lab.orgChart).map((r) => ({
+    ...r,
+    employmentKind: (r.employmentKind === 'temporal' ? 'temporal' : 'base') as 'base' | 'temporal',
+  }));
   const inbox = readHandoffInbox(lab.id);
   const recentBoardEvents = readBoardEvents(lab.id, 30);
   const centralBoardSummary = getBoardSummary(lab.id);
@@ -850,9 +880,11 @@ export function selectActiveLab(labId: string): LabEnterprise {
 }
 
 export async function syncTacitKnowledgeToHybridMemory(
-  entry: TacitKnowledgeEntry
+  entry: TacitKnowledgeEntry,
+  labId?: string
 ): Promise<void> {
-  await mutateTemporalNode({
+  const targetLabId = labId || readLabEnterprise().id;
+  await mutateLabGraphNode(targetLabId, {
     key: entry.syncedGraphKey,
     label: `${entry.kind.toUpperCase()}: ${entry.title.slice(0, 48)}`,
     kind: 'insight',
@@ -1189,8 +1221,8 @@ export async function generateNewLabEnterprise(params: {
   };
 
   writeLabAtomic(nextLab);
-  await syncTacitKnowledgeToHybridMemory(tacitInit);
-  await mutateTemporalNode({
+  await syncTacitKnowledgeToHybridMemory(tacitInit, nextLab.id);
+  await mutateLabGraphNode(nextLab.id, {
     key: 'laboratorio_activo',
     label: nextLab.brand.name,
     kind: 'decision',
@@ -1206,7 +1238,11 @@ export async function generateNewLabEnterprise(params: {
 
 export async function updateLabRoleModel(
   roleId: string,
-  patch: { assignedModel?: ModelId; systemPrompt?: string }
+  patch: {
+    assignedModel?: ModelId;
+    systemPrompt?: string;
+    webLlmConfig?: Partial<WebLlmConfig>;
+  }
 ): Promise<LabEnterprise> {
   return runExclusiveLabMutation((current) => {
     const nowIso = new Date().toISOString();
@@ -1214,17 +1250,25 @@ export async function updateLabRoleModel(
       typeof patch.assignedModel === 'string' && patch.assignedModel.trim()
         ? (patch.assignedModel.trim() as ModelId)
         : undefined;
-    const orgChart = current.orgChart.map((r) =>
-      r.id === roleId
-        ? {
-            ...r,
-            ...(cleanModel ? { assignedModel: cleanModel } : {}),
-            ...(typeof patch.systemPrompt === 'string' && patch.systemPrompt.trim()
-              ? { systemPrompt: patch.systemPrompt.trim() }
-              : {}),
-          }
-        : r
-    );
+    const orgChart = current.orgChart.map((r) => {
+      if (r.id !== roleId) return r;
+      const targetModel = cleanModel || r.assignedModel;
+      const shouldUpdateWebConfig = isWebModelId(targetModel) || Boolean(patch.webLlmConfig);
+      const nextWebConfig = shouldUpdateWebConfig
+        ? resolveDefaultWebConfigForModel(targetModel, {
+            ...(r.webLlmConfig || {}),
+            ...(patch.webLlmConfig || {}),
+          })
+        : r.webLlmConfig;
+      return {
+        ...r,
+        ...(cleanModel ? { assignedModel: cleanModel } : {}),
+        ...(shouldUpdateWebConfig ? { webLlmConfig: nextWebConfig } : {}),
+        ...(typeof patch.systemPrompt === 'string' && patch.systemPrompt.trim()
+          ? { systemPrompt: patch.systemPrompt.trim() }
+          : {}),
+      };
+    });
     const next: LabEnterprise = {
       ...current,
       version: current.version + 1,
@@ -1238,6 +1282,7 @@ export async function updateLabRoleModel(
 export async function applyDefaultModelToOrgChart(input: {
   defaultModel: ModelId;
   parallelMode?: 'paralelo' | 'secuencial';
+  defaultWebLlmConfig?: Partial<WebLlmConfig>;
 }): Promise<LabEnterprise> {
   recordSystemActivity(true);
   const cleanModel = input.defaultModel.trim() as ModelId;
@@ -1247,9 +1292,17 @@ export async function applyDefaultModelToOrgChart(input: {
 
   const updated = await runExclusiveLabMutation((current) => {
     const nowIso = new Date().toISOString();
+    const isWeb = isWebModelId(cleanModel);
+    const resolvedWebConfig = isWeb
+      ? resolveDefaultWebConfigForModel(
+          cleanModel,
+          input.defaultWebLlmConfig || current.defaultWebLlmConfig
+        )
+      : undefined;
     const orgChart = current.orgChart.map((r) => ({
       ...r,
       assignedModel: cleanModel,
+      ...(isWeb && resolvedWebConfig ? { webLlmConfig: resolvedWebConfig } : {}),
     }));
     const wavePlan = planParallelExecutionWaves(orgChart);
     const noteMsg: ChannelMessage = {
@@ -1258,7 +1311,9 @@ export async function applyDefaultModelToOrgChart(input: {
       fromRoleId: orgChart[0]?.id || 'role_director_estudio',
       fromName: orgChart[0]?.name || 'Directora del Estudio',
       kind: 'validacion',
-      content: `LLM por defecto actualizado a "${cleanModel}" en los ${orgChart.length} puestos del organigrama. ${wavePlan.summary}`,
+      content: isWeb && resolvedWebConfig
+        ? `LLM por defecto actualizado a "${cleanModel}" (${resolvedWebConfig.url} · "${resolvedWebConfig.description}") en los ${orgChart.length} puestos del organigrama. ${wavePlan.summary}`
+        : `LLM por defecto actualizado a "${cleanModel}" en los ${orgChart.length} puestos del organigrama. ${wavePlan.summary}`,
       validationStatus: 'aprobado',
       createdAt: nowIso,
     };
@@ -1266,6 +1321,7 @@ export async function applyDefaultModelToOrgChart(input: {
       ...current,
       version: current.version + 1,
       defaultModel: cleanModel,
+      defaultWebLlmConfig: isWeb ? resolvedWebConfig : current.defaultWebLlmConfig,
       parallelMode: input.parallelMode || current.parallelMode || 'paralelo',
       orgChart,
       channelMessages: [noteMsg, ...current.channelMessages].slice(0, 40),
@@ -1274,7 +1330,7 @@ export async function applyDefaultModelToOrgChart(input: {
     return { next, result: next };
   });
 
-  await mutateTemporalNode({
+  await mutateLabGraphNode(updated.id, {
     key: 'lab_modelo_por_defecto',
     label: `LLM por defecto: ${cleanModel}`,
     kind: 'decision',
@@ -1373,7 +1429,7 @@ export async function updateLabScene(
   });
 
   if (completedHumanNote && updatedSceneTitle) {
-    await mutateTemporalNode({
+    await mutateLabGraphNode(updatedLab.id, {
       key: `lab_${sceneId}`,
       label: updatedSceneTitle,
       kind: 'task',
@@ -1469,7 +1525,7 @@ export async function recordLabTacitLearning(input: {
     return { next, result: next };
   });
 
-  await syncTacitKnowledgeToHybridMemory(createdEntry);
+  await syncTacitKnowledgeToHybridMemory(createdEntry, lab.id);
   return { lab, entry: createdEntry };
 }
 
@@ -1528,7 +1584,7 @@ export async function runLabCoordinationAudit(): Promise<{
 
   writeLabAtomic(nextLab);
 
-  await mutateTemporalNode({
+  await mutateLabGraphNode(nextLab.id, {
     key: 'lab_auditoria_canales',
     label: 'Auditoría Armónica de Canales',
     kind: 'decision',
@@ -1545,6 +1601,7 @@ export async function executeLabSceneWithAgent(params: {
   sceneId: string;
   roleIdOverride?: string;
   modelOverride?: ModelId;
+  webLlmConfig?: Partial<WebLlmConfig>;
   extraInstruction?: string;
   onEvent: (evt: AgentEvent) => void;
 }): Promise<{
@@ -1628,9 +1685,18 @@ export async function executeLabSceneWithAgent(params: {
 
   const filesBefore = new Set(listWorkspaceArtifactNames());
 
-  const result = chosenModel.startsWith('local-')
-    ? await runLocalAgentTurn({
-        model: chosenModel as LocalModelId,
+  const sceneWebConfig = isWebModelId(chosenModel)
+    ? resolveDefaultWebConfigForModel(chosenModel, {
+        ...(labBefore.defaultWebLlmConfig || {}),
+        ...(role.webLlmConfig || {}),
+        ...(params.webLlmConfig || {}),
+      })
+    : undefined;
+
+  const result = isWebModelId(chosenModel)
+    ? await runWebLlmAgentTurn({
+        model: chosenModel,
+        webLlmConfig: sceneWebConfig,
         systemInstruction: specialistSystemInstruction,
         historyMessages: [],
         userPrompt,
@@ -1638,25 +1704,42 @@ export async function executeLabSceneWithAgent(params: {
         allowedToolNames: sandboxPolicy.allowedToolNames,
         sandboxPolicy,
         scopedOutputDir: 'lab_3d',
-        skipHandoffBrief: true,
+        isolatedLabId: labBefore.id,
         onSecurityBlock,
         onDelegate,
         onEvent: params.onEvent,
       })
-    : await runGeminiAgentTurn({
-        model: chosenModel,
-        systemInstruction: specialistSystemInstruction,
-        historyMessages: [],
-        userPrompt,
-        enabledTools: sandboxPolicy.enabledTools,
-        allowedToolNames: sandboxPolicy.allowedToolNames,
-        sandboxPolicy,
-        scopedOutputDir: 'lab_3d',
-        skipHandoffBrief: true,
-        onSecurityBlock,
-        onDelegate,
-        onEvent: params.onEvent,
-      });
+    : chosenModel.startsWith('local-')
+      ? await runLocalAgentTurn({
+          model: chosenModel as LocalModelId,
+          systemInstruction: specialistSystemInstruction,
+          historyMessages: [],
+          userPrompt,
+          enabledTools: sandboxPolicy.enabledTools,
+          allowedToolNames: sandboxPolicy.allowedToolNames,
+          sandboxPolicy,
+          scopedOutputDir: 'lab_3d',
+          isolatedLabId: labBefore.id,
+          skipHandoffBrief: true,
+          onSecurityBlock,
+          onDelegate,
+          onEvent: params.onEvent,
+        })
+      : await runGeminiAgentTurn({
+          model: chosenModel,
+          systemInstruction: specialistSystemInstruction,
+          historyMessages: [],
+          userPrompt,
+          enabledTools: sandboxPolicy.enabledTools,
+          allowedToolNames: sandboxPolicy.allowedToolNames,
+          sandboxPolicy,
+          scopedOutputDir: 'lab_3d',
+          isolatedLabId: labBefore.id,
+          skipHandoffBrief: true,
+          onSecurityBlock,
+          onDelegate,
+          onEvent: params.onEvent,
+        });
 
   const filesAfter = listWorkspaceArtifactNames();
   const discoveredArtifacts = new Set<string>(sceneBefore.artifactPaths);
@@ -1788,8 +1871,22 @@ export async function executeLabSceneWithAgent(params: {
     return { next, result: next };
   });
 
-  await syncTacitKnowledgeToHybridMemory(autoTacit);
-  await mutateTemporalNode({
+  for (const tr of result.traces) {
+    const cmd =
+      tr.toolName === 'run_bash' && typeof tr.args?.command === 'string'
+        ? String(tr.args.command)
+        : undefined;
+    await recordLabRoleToolUsage(
+      labBefore.id,
+      evolvedRole,
+      tr.toolName,
+      tr.status === 'completed',
+      cmd
+    ).catch(() => undefined);
+  }
+
+  await syncTacitKnowledgeToHybridMemory(autoTacit, labBefore.id);
+  await mutateLabGraphNode(labBefore.id, {
     key: `lab_${sceneBefore.id}`,
     label: sceneBefore.title,
     kind: 'artifact',
@@ -1800,7 +1897,7 @@ export async function executeLabSceneWithAgent(params: {
   }).catch(() => undefined);
 
   if (updatedLab.memoryGraphKeys.length > 0) {
-    await mutateTemporalEdge({
+    await mutateLabGraphEdge(labBefore.id, {
       fromKeyOrId: `lab_${sceneBefore.id}`,
       toKeyOrId: autoTacit.syncedGraphKey,
       relation: 'produces',
@@ -1813,7 +1910,7 @@ export async function executeLabSceneWithAgent(params: {
     lab: updatedLab,
     text: result.text,
     traces: result.traces,
-    hybridMemory: readHybridGraph(),
+    hybridMemory: readLabGraph(labBefore.id),
   };
 }
 
@@ -1838,6 +1935,9 @@ async function resolveRunnableBrain(preferredModel: ModelId): Promise<{
   isLocal: boolean;
   reroutedFromApi: boolean;
 }> {
+  if (isWebModelId(preferredModel)) {
+    return { model: preferredModel, isLocal: false, reroutedFromApi: false };
+  }
   const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
   if (!isLocalModelId(preferredModel) && hasGeminiKey) {
     return { model: preferredModel, isLocal: false, reroutedFromApi: false };
@@ -1926,6 +2026,51 @@ Devuelve JSON estricto con esta estructura:
 }`;
 
   try {
+    if (isWebModelId(params.brainModel)) {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (apiKey && apiKey.trim()) {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const resp = await ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: [{ role: 'user', parts: [{ text: `${sysMsg}\n\n${userMsg}` }] }],
+          config: {
+            responseMimeType: 'application/json',
+            temperature: 0.3,
+          },
+        });
+        return extractFirstJsonObject(resp.text || '');
+      }
+      const installedLocal = getInstalledLocalModelId();
+      if (installedLocal) {
+        await ensureLocalLlmRunning(installedLocal);
+        const endpoint = getLocalLlmEndpoint();
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: installedLocal,
+            messages: [
+              { role: 'system', content: sysMsg },
+              { role: 'user', content: userMsg.slice(0, 2600) },
+            ],
+            temperature: 0.2,
+            max_tokens: 720,
+          }),
+          signal: AbortSignal.timeout(35000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          return extractFirstJsonObject(data.choices?.[0]?.message?.content || '');
+        }
+      }
+      return null;
+    }
+
     if (isLocalModelId(params.brainModel)) {
       await ensureLocalLlmRunning(params.brainModel as LocalModelId);
       const endpoint = getLocalLlmEndpoint();
@@ -1978,6 +2123,7 @@ Devuelve JSON estricto con esta estructura:
 export async function planLabFromTaskPrompt(params: {
   prompt: string;
   overrideDefaultModel?: ModelId;
+  overrideWebLlmConfig?: Partial<WebLlmConfig>;
 }): Promise<{
   lab: LabEnterprise;
   wavePlan: ReturnType<typeof planParallelExecutionWaves>;
@@ -2044,6 +2190,13 @@ export async function planLabFromTaskPrompt(params: {
     },
   };
 
+  const resolvedWebDefault = isWebModelId(activeBrain.model)
+    ? resolveDefaultWebConfigForModel(activeBrain.model, {
+        ...(current.defaultWebLlmConfig || {}),
+        ...(params.overrideWebLlmConfig || {}),
+      })
+    : current.defaultWebLlmConfig;
+
   const baseBlueprint = deriveTaskArchitectureBlueprint({
     problemStatement: cleanPrompt,
     complexity,
@@ -2051,7 +2204,11 @@ export async function planLabFromTaskPrompt(params: {
   });
 
   // Merge LLM-proposed roles if valid (preserving hierarchy + connectors + validation criteria)
-  let orgChart: OrgAgentRole[] = baseBlueprint.orgChart;
+  let orgChart: OrgAgentRole[] = baseBlueprint.orgChart.map((r) =>
+    isWebModelId(activeBrain.model) && resolvedWebDefault
+      ? { ...r, webLlmConfig: resolvedWebDefault }
+      : r
+  );
   if (llmPlan && Array.isArray(llmPlan.roles) && llmPlan.roles.length >= 2) {
     const validRoles: OrgAgentRole[] = [];
     const seenIds = new Set<string>();
@@ -2081,6 +2238,9 @@ export async function planLabFromTaskPrompt(params: {
         tier: i === 0 ? 1 : Number(obj.tier) === 3 ? 3 : 2,
         specialty: String(obj.specialty || 'Especialista derivado por el cerebro LLM'),
         assignedModel: activeBrain.model,
+        ...(isWebModelId(activeBrain.model) && resolvedWebDefault
+          ? { webLlmConfig: resolvedWebDefault }
+          : {}),
         systemPrompt: String(obj.systemPrompt || 'Ejecuta tu parte de la tarea con artefactos verificables en disco.'),
         allowedTools: allowedTools.length > 0 ? allowedTools : ['bash', 'memory'],
         connectors: Array.isArray(obj.connectors) ? obj.connectors.map(String).slice(0, 5) : ['Bash', 'Memoria'],
@@ -2091,6 +2251,7 @@ export async function planLabFromTaskPrompt(params: {
             : ['Artefacto real verificado en ./workspace'],
         status: 'listo',
         deliverablesCount: 0,
+        employmentKind: 'base',
       });
     }
     if (validRoles.length >= 2) {
@@ -2230,6 +2391,7 @@ export async function planLabFromTaskPrompt(params: {
     version: current.version + 1,
     architectureReady: true,
     defaultModel: activeBrain.model,
+    defaultWebLlmConfig: resolvedWebDefault,
     complexity,
     orgChart,
     channels,
@@ -2241,7 +2403,7 @@ export async function planLabFromTaskPrompt(params: {
 
   writeLabAtomic(nextLab);
 
-  await mutateTemporalNode({
+  await mutateLabGraphNode(nextLab.id, {
     key: 'lab_complejidad_actual',
     label: `Arquitectura ${complexity.tier} (${complexity.score}/100)`,
     kind: 'decision',
@@ -2338,7 +2500,7 @@ export async function manageLabExternalTool(params: {
     return { next: draft, result: draft };
   });
 
-  await mutateTemporalNode({
+  await mutateLabGraphNode(updated.id, {
     key: `tool_${tool.id}`,
     label: tool.name,
     kind: 'capability',
@@ -2478,16 +2640,17 @@ async function runDeterministicRoleFallback(params: {
     connectorUsed = 'TTS Voz en Off Español + loudnorm';
   }
 
+  const currentLabId = readLabEnterprise().id;
   const memKey = `agente_${role.id}_ultimo_estado`;
   const memSummary = `[${role.name}] Completó "${lane.subtaskTitle}" en ./workspace/${outputDir} usando ${connectorUsed}. Recuperación ante error de LLM (${reason.slice(0, 90)}).`;
-  upsertMemory({
+  upsertLabMemory(currentLabId, {
     key: memKey,
     category: 'estado_agente',
     content: memSummary,
     tags: ['laboratorio', role.id, outputDir],
     source: 'agente',
   });
-  await mutateTemporalNode({
+  await mutateLabGraphNode(currentLabId, {
     key: memKey,
     label: `${role.name} · Estado`,
     kind: 'task',
@@ -2547,6 +2710,7 @@ export async function executeLabTaskWithParallelTeam(params: {
   executionMode?: 'paralelo' | 'secuencial';
   useDefaultModel?: boolean;
   overrideDefaultModel?: ModelId;
+  overrideWebLlmConfig?: Partial<WebLlmConfig>;
   appendToScenes?: boolean;
   onEvent: (evt: { type: string; data: Record<string, unknown> }) => void;
 }): Promise<{
@@ -2564,6 +2728,7 @@ export async function executeLabTaskWithParallelTeam(params: {
   const planned = await planLabFromTaskPrompt({
     prompt: cleanPrompt,
     overrideDefaultModel: params.useDefaultModel ? params.overrideDefaultModel : undefined,
+    overrideWebLlmConfig: params.useDefaultModel ? params.overrideWebLlmConfig : undefined,
   });
   const labBefore = planned.lab;
 
@@ -2603,6 +2768,12 @@ export async function executeLabTaskWithParallelTeam(params: {
     wavePlan,
   });
 
+  const initialTimeline = buildCapCutTimelineForTask({
+    orgChart: labBefore.orgChart,
+    hiredRoles: [],
+    lanes,
+  });
+
   const nowIso = new Date().toISOString();
   const taskRun: LabTaskRun = {
     id: taskId,
@@ -2615,6 +2786,9 @@ export async function executeLabTaskWithParallelTeam(params: {
     status: 'ejecutando',
     parallelBatchSummary: wavePlan.summary,
     lanes: lanes.map((l) => ({ ...l })),
+    totalDurationSec: initialTimeline.totalDurationSec,
+    hiredRoles: [],
+    timelineClips: initialTimeline.clips,
     generatedSceneIds: [],
     masterArtifactPaths: [],
     createdAt: nowIso,
@@ -2882,31 +3056,20 @@ export async function executeLabTaskWithParallelTeam(params: {
       let resText = '';
       let resTraces: ToolExecutionTrace[] = [];
 
+      const roleWebConfig = isWebModelId(chosenModel)
+        ? resolveDefaultWebConfigForModel(chosenModel, {
+            ...(labBefore.defaultWebLlmConfig || {}),
+            ...(role.webLlmConfig || {}),
+            ...(lane.webLlmConfig || {}),
+            ...(params.overrideWebLlmConfig || {}),
+          })
+        : undefined;
+
       try {
-        const res = isLocalModelId(chosenModel)
-          ? await runLocalAgentTurn({
-              model: chosenModel as LocalModelId,
-              systemInstruction: specialistSystem,
-              historyMessages: [],
-              userPrompt,
-              enabledTools,
-              allowedToolNames: localRoleTools,
-              sandboxPolicy,
-              scopedOutputDir: outputDir,
-              onSecurityBlock,
-              onDelegate,
-              skipHandoffBrief: true,
-              skipDefaultToolPreamble: true,
-              requireToolOnFirstStep: true,
-              stopAfterToolSuccess: true,
-              maxSteps: 3,
-              maxTokens: 480,
-              handoffLimit: 1,
-              completionTimeoutMs: 65000,
-              onEvent: forwardEvent,
-            })
-          : await runGeminiAgentTurn({
+        const res = isWebModelId(chosenModel)
+          ? await runWebLlmAgentTurn({
               model: chosenModel,
+              webLlmConfig: roleWebConfig,
               systemInstruction: specialistSystem,
               historyMessages: [],
               userPrompt,
@@ -2914,11 +3077,49 @@ export async function executeLabTaskWithParallelTeam(params: {
               allowedToolNames: sandboxPolicy.allowedToolNames,
               sandboxPolicy,
               scopedOutputDir: outputDir,
-              skipHandoffBrief: true,
+              isolatedLabId: labBefore.id,
               onSecurityBlock,
               onDelegate,
               onEvent: forwardEvent,
-            });
+            })
+          : isLocalModelId(chosenModel)
+            ? await runLocalAgentTurn({
+                model: chosenModel as LocalModelId,
+                systemInstruction: specialistSystem,
+                historyMessages: [],
+                userPrompt,
+                enabledTools,
+                allowedToolNames: localRoleTools,
+                sandboxPolicy,
+                scopedOutputDir: outputDir,
+                isolatedLabId: labBefore.id,
+                onSecurityBlock,
+                onDelegate,
+                skipHandoffBrief: true,
+                skipDefaultToolPreamble: true,
+                requireToolOnFirstStep: true,
+                stopAfterToolSuccess: true,
+                maxSteps: 3,
+                maxTokens: 480,
+                handoffLimit: 1,
+                completionTimeoutMs: 65000,
+                onEvent: forwardEvent,
+              })
+            : await runGeminiAgentTurn({
+                model: chosenModel,
+                systemInstruction: specialistSystem,
+                historyMessages: [],
+                userPrompt,
+                enabledTools,
+                allowedToolNames: sandboxPolicy.allowedToolNames,
+                sandboxPolicy,
+                scopedOutputDir: outputDir,
+                isolatedLabId: labBefore.id,
+                skipHandoffBrief: true,
+                onSecurityBlock,
+                onDelegate,
+                onEvent: forwardEvent,
+              });
         resText = res.text;
         resTraces = res.traces;
       } catch (llmErr) {
@@ -3009,6 +3210,20 @@ export async function executeLabTaskWithParallelTeam(params: {
       });
       evolvedRolesMap.set(role.id, evolvedRole);
 
+      for (const tr of resTraces) {
+        const cmd =
+          tr.toolName === 'run_bash' && typeof tr.args?.command === 'string'
+            ? String(tr.args.command)
+            : undefined;
+        await recordLabRoleToolUsage(
+          labBefore.id,
+          evolvedRole,
+          tr.toolName,
+          tr.status === 'completed',
+          cmd
+        ).catch(() => undefined);
+      }
+
       appendBoardEvent({
         labId: labBefore.id,
         taskId,
@@ -3078,7 +3293,11 @@ export async function executeLabTaskWithParallelTeam(params: {
         taskRun.lanes.filter((l) => l.waveIndex === wave.waveIndex)
       ).flatMap((g) => g.items);
       const hasApiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
-      const allApiRoles = hasApiKey && wave.roles.every((r) => !isLocalModelId(r.assignedModel));
+      const allApiRoles =
+        hasApiKey &&
+        wave.roles.every(
+          (r) => !isLocalModelId(r.assignedModel) && !isWebModelId(r.assignedModel)
+        );
       const concurrency = allApiRoles ? 6 : 1;
       for (let i = 0; i < waveLanes.length; i += concurrency) {
         const chunk = waveLanes.slice(i, i + concurrency);
@@ -3228,6 +3447,14 @@ export async function executeLabTaskWithParallelTeam(params: {
     completedCount === taskRun.lanes.length ? 'completado' : 'con_observaciones';
   taskRun.masterArtifactPaths = masterMedia;
   taskRun.completedAt = finishedIso;
+  const finalTimeline = buildCapCutTimelineForTask({
+    orgChart: labBefore.orgChart,
+    hiredRoles: taskRun.hiredRoles,
+    lanes: taskRun.lanes,
+    totalDurationSec: taskRun.totalDurationSec,
+  });
+  taskRun.totalDurationSec = finalTimeline.totalDurationSec;
+  taskRun.timelineClips = finalTimeline.clips;
 
   const generatedScenes: LabScene[] = [];
   if (params.appendToScenes !== false) {
@@ -3334,8 +3561,8 @@ export async function executeLabTaskWithParallelTeam(params: {
     return { next, result: next };
   });
 
-  await syncTacitKnowledgeToHybridMemory(autoTacit);
-  await mutateTemporalNode({
+  await syncTacitKnowledgeToHybridMemory(autoTacit, labBefore.id);
+  await mutateLabGraphNode(labBefore.id, {
     key: `lab_task_${taskRun.id}`,
     label: taskRun.title.slice(0, 48),
     kind: 'task',
@@ -3348,7 +3575,7 @@ export async function executeLabTaskWithParallelTeam(params: {
   return {
     lab: updatedLab,
     task: taskRun,
-    hybridMemory: readHybridGraph(),
+    hybridMemory: readLabGraph(labBefore.id),
   };
 }
 
@@ -3399,7 +3626,10 @@ export async function respawnStatelessRoleInTask(params: {
   if (!targetLane) {
     throw new Error(`El puesto "${params.roleId}" no tiene carril en la tarea "${params.taskId}".`);
   }
-  const rawRole = currentLab.orgChart.find((r) => r.id === params.roleId) || currentLab.orgChart[0];
+  const rawRole =
+    currentLab.orgChart.find((r) => r.id === params.roleId) ||
+    (targetTask.hiredRoles || []).find((r) => r.id === params.roleId) ||
+    currentLab.orgChart[0];
   const { role } = loadOrInitializeRoleEvolution(currentLab.id, rawRole);
   const sandboxPolicy = resolveRoleSandboxPolicy(role);
   const recovery = buildStatelessRecoverySnapshot(currentLab.id, targetTask.id, role.id);
@@ -3460,9 +3690,14 @@ export async function respawnStatelessRoleInTask(params: {
   let resTraces: ToolExecutionTrace[] = [];
 
   try {
-    const res = isLocalModelId(chosenModel)
-      ? await runLocalAgentTurn({
-          model: chosenModel as LocalModelId,
+    const res = isWebModelId(chosenModel)
+      ? await runWebLlmAgentTurn({
+          model: chosenModel,
+          webLlmConfig: resolveDefaultWebConfigForModel(chosenModel, {
+            ...(currentLab.defaultWebLlmConfig || {}),
+            ...(role.webLlmConfig || {}),
+            ...(targetLane.webLlmConfig || {}),
+          }),
           systemInstruction: systemPrompt,
           historyMessages: [],
           userPrompt,
@@ -3470,24 +3705,39 @@ export async function respawnStatelessRoleInTask(params: {
           allowedToolNames: sandboxPolicy.allowedToolNames,
           sandboxPolicy,
           scopedOutputDir: targetTask.outputDir,
-          skipHandoffBrief: true,
-          maxSteps: 3,
-          maxTokens: 480,
-          completionTimeoutMs: 65000,
+          isolatedLabId: currentLab.id,
           onEvent: () => undefined,
         })
-      : await runGeminiAgentTurn({
-          model: chosenModel,
-          systemInstruction: systemPrompt,
-          historyMessages: [],
-          userPrompt,
-          enabledTools: sandboxPolicy.enabledTools,
-          allowedToolNames: sandboxPolicy.allowedToolNames,
-          sandboxPolicy,
-          scopedOutputDir: targetTask.outputDir,
-          skipHandoffBrief: true,
-          onEvent: () => undefined,
-        });
+      : isLocalModelId(chosenModel)
+        ? await runLocalAgentTurn({
+            model: chosenModel as LocalModelId,
+            systemInstruction: systemPrompt,
+            historyMessages: [],
+            userPrompt,
+            enabledTools: sandboxPolicy.enabledTools,
+            allowedToolNames: sandboxPolicy.allowedToolNames,
+            sandboxPolicy,
+            scopedOutputDir: targetTask.outputDir,
+            isolatedLabId: currentLab.id,
+            skipHandoffBrief: true,
+            maxSteps: 3,
+            maxTokens: 480,
+            completionTimeoutMs: 65000,
+            onEvent: () => undefined,
+          })
+        : await runGeminiAgentTurn({
+            model: chosenModel,
+            systemInstruction: systemPrompt,
+            historyMessages: [],
+            userPrompt,
+            enabledTools: sandboxPolicy.enabledTools,
+            allowedToolNames: sandboxPolicy.allowedToolNames,
+            sandboxPolicy,
+            scopedOutputDir: targetTask.outputDir,
+            isolatedLabId: currentLab.id,
+            skipHandoffBrief: true,
+            onEvent: () => undefined,
+          });
     resText = res.text;
     resTraces = res.traces;
   } catch (err) {
@@ -3617,5 +3867,458 @@ export async function seedAndSelectCodigoCosmosLab(): Promise<{
   const hydrated = writeLabAtomic(lab);
   return { lab: hydrated, task };
 }
+
+export async function hireTaskTemporaryRole(
+  taskId: string,
+  input: {
+    name: string;
+    title: string;
+    specialty: string;
+    assignedModel?: ModelId;
+    webLlmConfig?: Partial<WebLlmConfig>;
+    startSec?: number;
+    durationSec?: number;
+  }
+): Promise<{ lab: LabEnterprise; task: LabTaskRun; hiredRole: OrgAgentRole }> {
+  recordSystemActivity(true);
+  let createdRole!: OrgAgentRole;
+  let updatedTask!: LabTaskRun;
+
+  const updatedLab = await runExclusiveLabMutation((current) => {
+    const task = (current.tasks || []).find((t) => t.id === taskId);
+    if (!task) {
+      throw new Error(`No se encontró la tarea "${taskId}".`);
+    }
+    const model = (input.assignedModel || current.defaultModel || 'gemini-4-hydrogen') as ModelId;
+    const webLlmConfig = isWebModelId(model)
+      ? resolveDefaultWebConfigForModel(model, {
+          ...(current.defaultWebLlmConfig || {}),
+          ...(input.webLlmConfig || {}),
+        })
+      : undefined;
+
+    createdRole = createTemporaryTaskRole({
+      name: input.name,
+      title: input.title,
+      specialty: input.specialty,
+      taskId: task.id,
+      assignedModel: model,
+      webLlmConfig,
+    });
+
+    const newLane: LabTaskLane = {
+      roleId: createdRole.id,
+      roleName: createdRole.name,
+      roleTitle: createdRole.title,
+      assignedModel: model,
+      ...(webLlmConfig ? { webLlmConfig } : {}),
+      waveIndex: 0,
+      subtaskTitle: `${createdRole.title} (Contratado temporal)`,
+      objective: createdRole.specialty,
+      expectedArtifact: `${task.outputDir}/${createdRole.id}.md`,
+      status: 'pendiente',
+      liveNote: 'Contratado temporalmente para reforzar la carga de trabajo y plazos.',
+      artifactPaths: [],
+      traceCount: 0,
+    };
+
+    const nextHired = [...(task.hiredRoles || []), createdRole];
+    const nextLanes = [...task.lanes, newLane];
+    const built = buildCapCutTimelineForTask({
+      orgChart: current.orgChart,
+      hiredRoles: nextHired,
+      lanes: nextLanes,
+      totalDurationSec: task.totalDurationSec,
+    });
+
+    const existingClipByRole = new Map((task.timelineClips || []).map((c) => [c.roleId, c]));
+    const mergedClips: LabTimelineClip[] = built.clips.map((clip) => {
+      if (clip.roleId === createdRole.id && (typeof input.startSec === 'number' || typeof input.durationSec === 'number')) {
+        return normalizeTimelineClip(
+          {
+            ...clip,
+            startSec: typeof input.startSec === 'number' ? input.startSec : clip.startSec,
+            durationSec: typeof input.durationSec === 'number' ? input.durationSec : clip.durationSec,
+          },
+          built.totalDurationSec
+        );
+      }
+      const prev = existingClipByRole.get(clip.roleId);
+      if (prev) {
+        return normalizeTimelineClip(
+          {
+            ...clip,
+            startSec: prev.startSec,
+            durationSec: prev.durationSec,
+          },
+          built.totalDurationSec
+        );
+      }
+      return clip;
+    });
+
+    updatedTask = {
+      ...task,
+      hiredRoles: nextHired,
+      lanes: nextLanes,
+      totalDurationSec: built.totalDurationSec,
+      timelineClips: mergedClips,
+    };
+
+    const nextTasks = (current.tasks || []).map((t) => (t.id === taskId ? updatedTask : t));
+    const act: LabActivityEntry = {
+      id: crypto.randomUUID(),
+      kind: 'thought',
+      roleId: createdRole.id,
+      roleName: createdRole.name,
+      roleTitle: createdRole.title,
+      message: `Contratado rol temporal "${createdRole.title}" (${createdRole.name}) para reforzar la tarea "${task.title}".`,
+      modelUsed: model,
+      createdAt: new Date().toISOString(),
+    };
+
+    const next: LabEnterprise = {
+      ...current,
+      version: current.version + 1,
+      tasks: nextTasks,
+      activityStream: [act, ...(current.activityStream || [])].slice(0, 100),
+      updatedAt: new Date().toISOString(),
+    };
+    return { next, result: next };
+  });
+
+  await mutateLabGraphNode(updatedLab.id, {
+    key: `hire_${createdRole.id}`,
+    label: `Temporal: ${createdRole.name} (${createdRole.title})`,
+    kind: 'decision',
+    summary: `Contratado temporalmente para tarea ${taskId}: ${createdRole.specialty}`,
+    state: 'active',
+    ownerAgent: createdRole.name,
+    tags: ['temporal', 'contratacion', taskId],
+  }).catch(() => undefined);
+
+  return { lab: updatedLab, task: updatedTask, hiredRole: createdRole };
+}
+
+export async function removeTaskTemporaryRole(
+  taskId: string,
+  roleId: string
+): Promise<{ lab: LabEnterprise; task: LabTaskRun }> {
+  recordSystemActivity(true);
+  let updatedTask!: LabTaskRun;
+  const updatedLab = await runExclusiveLabMutation((current) => {
+    const task = (current.tasks || []).find((t) => t.id === taskId);
+    if (!task) {
+      throw new Error(`No se encontró la tarea "${taskId}".`);
+    }
+    const nextHired = (task.hiredRoles || []).filter((r) => r.id !== roleId);
+    const nextLanes = task.lanes.filter((l) => l.roleId !== roleId);
+    const total = task.totalDurationSec || 40;
+    const nextClips = (task.timelineClips || [])
+      .filter((c) => c.roleId !== roleId)
+      .map((c) => normalizeTimelineClip(c, total));
+
+    updatedTask = {
+      ...task,
+      hiredRoles: nextHired,
+      lanes: nextLanes,
+      timelineClips: nextClips,
+    };
+
+    const next: LabEnterprise = {
+      ...current,
+      version: current.version + 1,
+      tasks: (current.tasks || []).map((t) => (t.id === taskId ? updatedTask : t)),
+      updatedAt: new Date().toISOString(),
+    };
+    return { next, result: next };
+  });
+
+  return { lab: updatedLab, task: updatedTask };
+}
+
+export async function updateTaskTimeline(
+  taskId: string,
+  payload: {
+    totalDurationSec?: number;
+    clips: LabTimelineClip[];
+  }
+): Promise<{ lab: LabEnterprise; task: LabTaskRun }> {
+  recordSystemActivity(true);
+  let updatedTask!: LabTaskRun;
+  const updatedLab = await runExclusiveLabMutation((current) => {
+    const task = (current.tasks || []).find((t) => t.id === taskId);
+    if (!task) {
+      throw new Error(`No se encontró la tarea "${taskId}".`);
+    }
+    const safeTotal = Math.max(
+      15,
+      Math.round(payload.totalDurationSec || task.totalDurationSec || 40)
+    );
+    const clips = (payload.clips || []).map((c) => normalizeTimelineClip(c, safeTotal));
+    updatedTask = {
+      ...task,
+      totalDurationSec: safeTotal,
+      timelineClips: clips,
+    };
+    const next: LabEnterprise = {
+      ...current,
+      version: current.version + 1,
+      tasks: (current.tasks || []).map((t) => (t.id === taskId ? updatedTask : t)),
+      updatedAt: new Date().toISOString(),
+    };
+    return { next, result: next };
+  });
+
+  return { lab: updatedLab, task: updatedTask };
+}
+
+export async function enrichAndSaveLabIntel(params: {
+  id?: string;
+  kind?: LabIntelEntityKind;
+  name?: string;
+  roleOrCategory?: string;
+  email?: string;
+  phone?: string;
+  channelName?: string;
+  subscribersCount?: string;
+  website?: string;
+  socialHandle?: string;
+  sourceUrl?: string;
+  sourceTitle?: string;
+  notes?: string;
+  rawText?: string;
+  autoSearchMissing?: boolean;
+  relatedToId?: string;
+  relationType?: LabIntelRelationType;
+  relationNote?: string;
+}): Promise<{
+  entity: LabIntelEntity;
+  state: LabIsolatedMemoryState;
+  searchAttempted: boolean;
+  searchSummary?: string;
+}> {
+  recordSystemActivity(true);
+  const lab = readLabEnterprise();
+  const extracted = extractVerifiedSourceContacts({
+    rawText: [
+      params.rawText,
+      params.notes,
+      params.sourceTitle,
+      params.name,
+      params.channelName,
+      params.email,
+      params.phone,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    sourceUrl: params.sourceUrl,
+    sourceTitle: params.sourceTitle,
+    kind: params.kind,
+    fallbackName: params.name,
+  });
+
+  let finalEmail = params.email?.trim() || extracted.email;
+  let finalPhone = params.phone?.trim() || extracted.phone;
+  let finalChannel = params.channelName?.trim() || extracted.channelName;
+  let finalSubs = params.subscribersCount?.trim() || extracted.subscribersCount;
+  let finalHandle = params.socialHandle?.trim() || extracted.socialHandle;
+  let finalWebsite = params.website?.trim() || extracted.website;
+  const resolvedName = (params.name || extracted.name || '').trim();
+  if (!resolvedName) {
+    throw new Error('Se requiere nombre, autor, canal o competidor para guardar en CRM.');
+  }
+
+  let searchAttempted = false;
+  let searchSummary = '';
+
+  if (params.autoSearchMissing !== false && (!finalEmail || !finalPhone)) {
+    searchAttempted = true;
+    const query = [resolvedName, finalChannel, finalWebsite, 'email contacto OR telefono']
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    try {
+      const searchRes = await callMcpTool('drive_sys_mcp', 'web_search', { query });
+      if (searchRes?.text) {
+        const fromWeb = extractVerifiedSourceContacts({
+          rawText: searchRes.text,
+          sourceUrl: params.sourceUrl,
+          kind: params.kind || extracted.kind,
+          fallbackName: resolvedName,
+        });
+        if (!finalEmail && fromWeb.email) finalEmail = fromWeb.email;
+        if (!finalPhone && fromWeb.phone) finalPhone = fromWeb.phone;
+        if (!finalSubs && fromWeb.subscribersCount) finalSubs = fromWeb.subscribersCount;
+        if (!finalHandle && fromWeb.socialHandle) finalHandle = fromWeb.socialHandle;
+        searchSummary =
+          fromWeb.email || fromWeb.phone
+            ? `Búsqueda web extra encontró datos públicos verificables (${[fromWeb.email, fromWeb.phone].filter(Boolean).join(', ')}).`
+            : 'Búsqueda web extra ejecutada: no apareció correo o teléfono público verificable (sin alucinar).';
+      }
+    } catch (err) {
+      searchSummary = `Búsqueda web extra no disponible (${err instanceof Error ? err.message : String(err)}).`;
+    }
+  }
+
+  const entity = await upsertLabIntelEntity(lab.id, {
+    id: params.id,
+    kind: params.kind || extracted.kind,
+    name: resolvedName,
+    roleOrCategory: params.roleOrCategory,
+    email: finalEmail,
+    phone: finalPhone,
+    channelName: finalChannel,
+    subscribersCount: finalSubs,
+    website: finalWebsite,
+    socialHandle: finalHandle,
+    sourceUrl: params.sourceUrl?.trim() || extracted.sourceUrl,
+    sourceTitle: params.sourceTitle?.trim() || extracted.sourceTitle,
+    notes: [params.notes?.trim(), searchSummary].filter(Boolean).join(' · ') || undefined,
+  });
+
+  if (params.relatedToId) {
+    await addLabIntelRelation(lab.id, {
+      fromEntityId: entity.id,
+      toEntityId: params.relatedToId,
+      relationType: params.relationType || 'contacto_de',
+      evidenceUrl: entity.sourceUrl,
+      note: params.relationNote,
+    }).catch(() => undefined);
+  }
+
+  return {
+    entity,
+    state: getLabIsolatedState(lab.id, lab.orgChart),
+    searchAttempted,
+    searchSummary: searchSummary || undefined,
+  };
+}
+
+export async function runLabBusinessChatTurn(params: {
+  prompt: string;
+  model?: ModelId;
+  webLlmConfig?: Partial<WebLlmConfig>;
+  roleId?: string;
+  enabledTools?: { bash: boolean; memory: boolean; mcp: boolean };
+  onEvent: (evt: AgentEvent) => void;
+}): Promise<{
+  text: string;
+  traces: ToolExecutionTrace[];
+  lab: LabEnterprise;
+  state: LabIsolatedMemoryState;
+  messages: ChatMessage[];
+}> {
+  const cleanPrompt = params.prompt.trim();
+  if (!cleanPrompt) {
+    throw new Error('El mensaje para el chat del laboratorio no puede estar vacío.');
+  }
+  recordSystemActivity(true);
+
+  const lab = readLabEnterprise();
+  const activeRole =
+    (params.roleId ? lab.orgChart.find((r) => r.id === params.roleId) : undefined) ||
+    lab.orgChart[0];
+  const chosenModel: ModelId =
+    params.model || activeRole?.assignedModel || lab.defaultModel || 'gemini-4-hydrogen';
+  const enabledTools = params.enabledTools || { bash: true, memory: true, mcp: true };
+
+  const isolatedContext = buildLabIsolatedPromptContext(lab.id, lab);
+  const systemInstruction = [
+    isolatedContext,
+    activeRole
+      ? `ROL ACTIVO EN CONVERSACIÓN: ${activeRole.name} (${activeRole.title}) — ${activeRole.specialty}\nDirectriz del puesto: ${activeRole.systemPrompt}`
+      : '',
+    `REGLAS DEL CHAT DEL LABORATORIO:
+1. Estás en la memoria 100% AISLADA del laboratorio "${lab.brand.name}". Todo memory_read/memory_write/memory_graph_* que ejecutes va EXCLUSIVAMENTE a este laboratorio.
+2. Si investigas cualquier artículo, artefacto leído, video/YouTube o competidor, extrae y guarda relaciones y datos públicos verificables (autor, canal, suscriptores, email, teléfono, sitio web) mediante \`lab_save_verified_intel\`.
+3. Si falta email o teléfono en la fuente original, realiza una búsqueda web extra (\`mcp__drive_sys_mcp__web_search\`). Si aun así no existen en fuentes reales, NO inventes ni rellenes datos falsos: informa qué campos quedaron pendientes para edición manual del usuario.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const historyBefore = getLabIsolatedState(lab.id, lab.orgChart).chatMessages;
+  const userMsg: ChatMessage = {
+    id: crypto.randomUUID(),
+    role: 'user',
+    content: cleanPrompt,
+    createdAt: new Date().toISOString(),
+  };
+  await appendLabChatMessage(lab.id, userMsg);
+
+  const webConfig = isWebModelId(chosenModel)
+    ? resolveDefaultWebConfigForModel(chosenModel, {
+        ...(lab.defaultWebLlmConfig || {}),
+        ...(activeRole?.webLlmConfig || {}),
+        ...(params.webLlmConfig || {}),
+      })
+    : undefined;
+
+  const result = isWebModelId(chosenModel)
+    ? await runWebLlmAgentTurn({
+        model: chosenModel,
+        webLlmConfig: webConfig,
+        systemInstruction,
+        historyMessages: historyBefore,
+        userPrompt: cleanPrompt,
+        enabledTools,
+        isolatedLabId: lab.id,
+        onEvent: params.onEvent,
+      })
+    : isLocalModelId(chosenModel)
+      ? await runLocalAgentTurn({
+          model: chosenModel as LocalModelId,
+          systemInstruction,
+          historyMessages: historyBefore,
+          userPrompt: cleanPrompt,
+          enabledTools,
+          isolatedLabId: lab.id,
+          onEvent: params.onEvent,
+        })
+      : await runGeminiAgentTurn({
+          model: chosenModel,
+          systemInstruction,
+          historyMessages: historyBefore,
+          userPrompt: cleanPrompt,
+          enabledTools,
+          isolatedLabId: lab.id,
+          onEvent: params.onEvent,
+        });
+
+  if (activeRole) {
+    for (const tr of result.traces) {
+      const cmd =
+        tr.toolName === 'run_bash' && typeof tr.args?.command === 'string'
+          ? String(tr.args.command)
+          : undefined;
+      await recordLabRoleToolUsage(
+        lab.id,
+        activeRole,
+        tr.toolName,
+        tr.status === 'completed',
+        cmd
+      ).catch(() => undefined);
+    }
+  }
+
+  const assistantMsg: ChatMessage = {
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content: result.text,
+    createdAt: new Date().toISOString(),
+    model: chosenModel,
+    traces: result.traces,
+  };
+  const nextMessages = await appendLabChatMessage(lab.id, assistantMsg);
+
+  return {
+    text: result.text,
+    traces: result.traces,
+    lab: readLabEnterprise(),
+    state: getLabIsolatedState(lab.id, lab.orgChart),
+    messages: nextMessages,
+  };
+}
+
 
 

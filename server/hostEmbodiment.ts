@@ -1,9 +1,14 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { formatBytes } from '../src/lib/agentUtils';
+import {
+  detectDesktopAndWindowManager,
+  detectHostProgramsAndIde,
+  parseOsReleaseContent,
+} from '../src/lib/hostEnvironment';
 import { AGENT_DATA_DIR, WORKSPACE_DIR } from './storage';
 
 const execFileAsync = promisify(execFile);
@@ -18,12 +23,21 @@ export interface HostSnapshot {
   projectRoot: string;
   workspaceDir: string;
   hostname: string;
+  username: string;
   platform: string;
+  osPrettyName: string;
   arch: string;
+  cpuModel: string;
   cpuCount: number;
   totalMemMb: number;
   freeMemMb: number;
   nodeVersion: string;
+  desktopEnvironment: string;
+  windowManager: string;
+  displayServer: string;
+  hostPrograms: string[];
+  containerOrCloud: string | null;
+  hostResidenceSummary: string;
   availableBinaries: string[];
   ytCookiesConfigured: boolean;
   workspaceFilesCount: number;
@@ -155,9 +169,54 @@ export function clearYouTubeCookies(): { cleared: boolean } {
   return { cleared: false };
 }
 
+function readOsPrettyNameSafe(): string {
+  try {
+    if (fs.existsSync('/etc/os-release')) {
+      const parsed = parseOsReleaseContent(fs.readFileSync('/etc/os-release', 'utf-8'));
+      if (parsed.prettyName) return parsed.prettyName;
+    }
+  } catch {
+    // ignore
+  }
+  return `${os.platform()} ${os.release()}`;
+}
+
+function readProcessCommandsSafe(): string {
+  try {
+    return execFileSync('ps', ['-eo', 'comm,args'], {
+      timeout: 700,
+      encoding: 'utf-8',
+      maxBuffer: 512 * 1024,
+    });
+  } catch {
+    return '';
+  }
+}
+
 export function collectHostSnapshot(): HostSnapshot {
   const ws = listWorkspaceSummary();
   const availableBinaries = HOST_BIN_CANDIDATES.filter((b) => findExecutableInPath(b));
+  const osPrettyName = readOsPrettyNameSafe();
+  const procText = readProcessCommandsSafe();
+  const wmInfo = detectDesktopAndWindowManager({
+    env: process.env,
+    processListText: procText,
+    platform: os.platform(),
+  });
+  const hostProgInfo = detectHostProgramsAndIde({
+    env: process.env,
+    processListText: procText,
+    hasDockerEnv: fs.existsSync('/.dockerenv'),
+    appName: 'Consola Agente',
+  });
+  const cpus = os.cpus();
+  let username = 'node';
+  try {
+    username = os.userInfo().username;
+  } catch {
+    username = process.env.USER || 'node';
+  }
+
   return {
     appName: 'Consola Agente',
     appFramework: 'React 19 + Vite + Express (puerto 3000)',
@@ -165,12 +224,21 @@ export function collectHostSnapshot(): HostSnapshot {
     projectRoot: PROJECT_ROOT,
     workspaceDir: WORKSPACE_DIR,
     hostname: os.hostname(),
+    username,
     platform: `${os.platform()} ${os.release()}`,
+    osPrettyName,
     arch: os.arch(),
-    cpuCount: os.cpus().length,
+    cpuModel: cpus[0]?.model?.trim() || `${os.arch()} CPU`,
+    cpuCount: cpus.length,
     totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
     freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
     nodeVersion: process.version,
+    desktopEnvironment: wmInfo.desktopEnvironment,
+    windowManager: wmInfo.windowManager,
+    displayServer: wmInfo.displayServer,
+    hostPrograms: hostProgInfo.detectedPrograms,
+    containerOrCloud: hostProgInfo.containerOrCloud,
+    hostResidenceSummary: hostProgInfo.summary,
     availableBinaries,
     ytCookiesConfigured: Boolean(resolveYouTubeCookiesPath()),
     workspaceFilesCount: ws.count,
@@ -180,28 +248,43 @@ export function collectHostSnapshot(): HostSnapshot {
   };
 }
 
-export function buildHostEmbodimentManifest(options?: { compact?: boolean }): string {
+export function buildHostEmbodimentManifest(options?: {
+  compact?: boolean;
+  webBrief?: boolean;
+}): string {
   const snap = collectHostSnapshot();
+
+  if (options?.webBrief) {
+    return [
+      `RESIDENCIA DEL AGENTE (${snap.appName}):`,
+      `- Aplicación y programas anfitriones: ${snap.hostResidenceSummary} | Proyecto: ${snap.projectRoot} | Carpeta de archivos: ./workspace`,
+      `- Sistema operativo y entorno gráfico: ${snap.osPrettyName} (${snap.platform}, ${snap.arch}) | Gestor de ventanas: ${snap.windowManager} | Escritorio: ${snap.desktopEnvironment} | Servidor gráfico: ${snap.displayServer}`,
+      `- Hardware del computador: Host "${snap.hostname}" (usuario: ${snap.username}), CPU ${snap.cpuModel} (${snap.cpuCount} hilos), RAM ${snap.freeMemMb}/${snap.totalMemMb} MB libres, binarios: ${snap.availableBinaries.join(', ')}.`,
+      `- Archivos actuales en ./workspace: ${snap.workspaceSummary}.`,
+    ].join('\n');
+  }
 
   if (options?.compact) {
     return [
       `RESIDENCIA Y GOBIERNO DEL COMPUTADOR (${snap.appName}):`,
-      `- Resides dentro de la app web "${snap.appName}" (${snap.appFramework}, raíz ${snap.projectRoot}, archivos en ./workspace).`,
+      `- Dónde resides: ${snap.hostResidenceSummary} (raíz ${snap.projectRoot}, archivos en ./workspace).`,
       `- Qué significa "aquí en el chat": el usuario te lee en ChatWorkspace.tsx. Escribir texto o enlaces Markdown NO muestra ni reproduce videos/audios. Para presentar un video/audio/imagen en el chat DEBES llamar a \`present_media_in_chat\` (con \`path\` en ./workspace o \`youtubeUrl\` si YouTube bloquea la descarga directa).`,
-      `- Computador actual: ${snap.platform} (${snap.cpuCount} CPUs, RAM: ${snap.freeMemMb} MB libres / ${snap.totalMemMb} MB totales). Binarios: ${snap.availableBinaries.join(', ')}. Cookies YouTube: ${snap.ytCookiesConfigured ? 'configuradas' : 'no configuradas'}.`,
+      `- SO y Gestor de ventanas: ${snap.osPrettyName} (${snap.platform}, ${snap.arch}) | Gestor de ventanas: ${snap.windowManager} | Escritorio: ${snap.desktopEnvironment} | Display: ${snap.displayServer}.`,
+      `- Computador actual: Host "${snap.hostname}" (${snap.username}), CPU ${snap.cpuModel} (${snap.cpuCount} CPUs), RAM: ${snap.freeMemMb}/${snap.totalMemMb} MB libres. Binarios: ${snap.availableBinaries.join(', ')}. Cookies YouTube: ${snap.ytCookiesConfigured ? 'configuradas' : 'no configuradas'}.`,
       `- Archivos actuales en ./workspace: ${snap.workspaceSummary}.`,
-      `- Gobierno del sistema: usa \`host_system_control\` para inspeccionar procesos/disco/red o ejecutar comandos reales en ${snap.projectRoot}, y \`app_list_source\`/\`app_read_source\`/\`app_patch_source\` para corregir la propia app en caliente.`,
+      `- Gobierno del sistema: usa \`host_system_control\` para inspeccionar procesos/disco/entorno gráfico o ejecutar comandos reales en ${snap.projectRoot}, y \`app_list_source\`/\`app_read_source\`/\`app_patch_source\` para corregir la propia app en caliente.`,
     ].join('\n');
   }
 
   return [
     `MANIFEST DE RESIDENCIA, APLICACIÓN Y GOBIERNO DEL COMPUTADOR (${snap.appName}):`,
-    `- Aplicación anfitriona: "${snap.appName}" (${snap.appFramework}) escuchando en http://0.0.0.0:${snap.port}.`,
+    `- Programa(s) y aplicación donde resides: ${snap.hostResidenceSummary}, escuchando en http://0.0.0.0:${snap.port}.`,
     `- Ruta raíz del proyecto: ${snap.projectRoot} (UI en src/components/ChatWorkspace.tsx y WorkspaceMediaPreview.tsx; backend en server.ts y server/*; carpeta de trabajo ./workspace = ${snap.workspaceDir}).`,
+    `- Sistema operativo y entorno de escritorio/ventanas: ${snap.osPrettyName} (kernel ${snap.platform}, arch ${snap.arch}) | Gestor de ventanas: ${snap.windowManager} | Entorno de escritorio: ${snap.desktopEnvironment} | Servidor gráfico: ${snap.displayServer}.`,
     `- Semántica de "aquí en el chat": el usuario interactúa en la pestaña Chat. Escribir texto o enlaces Markdown NO reproduce medios. Para mostrar y reproducir video, audio o imagen directamente dentro de tu respuesta en el chat DEBES invocar \`present_media_in_chat\` (con \`path\` en ./workspace o \`youtubeUrl\` cuando un sitio como YouTube exija cookies en la IP del servidor), o una herramienta que devuelva \`mediaPaths\` verificados.`,
-    `- Computador real que gobiernas: Host "${snap.hostname}", ${snap.platform} (${snap.arch}), ${snap.cpuCount} vCPUs, RAM: ${snap.freeMemMb} MB libres / ${snap.totalMemMb} MB totales, Node ${snap.nodeVersion}. Binarios disponibles: ${snap.availableBinaries.join(', ')}. Cookies YouTube: ${snap.ytCookiesConfigured ? 'activas (.agent-data/yt-cookies.txt)' : 'no configuradas'}.`,
+    `- Computador real que gobiernas: Host "${snap.hostname}" (usuario: ${snap.username}), CPU ${snap.cpuModel} (${snap.cpuCount} vCPUs), RAM: ${snap.freeMemMb} MB libres / ${snap.totalMemMb} MB totales, Node ${snap.nodeVersion}. Binarios disponibles: ${snap.availableBinaries.join(', ')}. Cookies YouTube: ${snap.ytCookiesConfigured ? 'activas (.agent-data/yt-cookies.txt)' : 'no configuradas'}.`,
     `- Inventario vivo en ./workspace: ${snap.workspaceSummary}.`,
-    `- Capacidades de gobierno: \`host_system_control\` (inspeccionar sistema, procesos, puertos y ejecutar comandos reales en ${snap.projectRoot}), \`present_media_in_chat\` (incrustar reproductor local o YouTube real en el chat), \`repair_workspace_video\` (diagnosticar/transcodificar a H.264), \`mcp__drive_sys_mcp__download_media_url\` (descargar medios con verificación ffprobe), y \`app_list_source\`/\`app_read_source\`/\`app_patch_source\` (autocorregir código de la app en caliente con rollback TypeScript).`,
+    `- Capacidades de gobierno: \`host_system_control\` (inspeccionar sistema, SO, gestor de ventanas, procesos, puertos y ejecutar comandos reales en ${snap.projectRoot}), \`present_media_in_chat\` (incrustar reproductor local o YouTube real en el chat), \`repair_workspace_video\` (diagnosticar/transcodificar a H.264), \`mcp__drive_sys_mcp__download_media_url\` (descargar medios con verificación ffprobe), y \`app_list_source\`/\`app_read_source\`/\`app_patch_source\` (autocorregir código de la app en caliente con rollback TypeScript).`,
   ].join('\n');
 }
 

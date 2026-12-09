@@ -30,6 +30,7 @@ import {
 import {
   buildAgentHandoffBrief,
 } from '../src/lib/hybridMemory';
+import { CognitiveFailureTracker } from '../src/lib/strategyAdjuster';
 import type {
   ChatEmbedMediaItem,
   ChatMessage,
@@ -62,6 +63,20 @@ import {
   listMemories,
   upsertMemory,
 } from './storage';
+import {
+  addLabIntelRelation,
+  deleteLabMemory,
+  getLabMemoryByKey,
+  listLabIntel,
+  listLabMemories,
+  mutateLabGraphEdge,
+  mutateLabGraphNode,
+  readLabGraph,
+  syncLabMemoryToGraph,
+  upsertLabIntelEntity,
+  upsertLabMemory,
+} from './labMemoryStore';
+import { extractVerifiedSourceContacts } from '../src/lib/labTimeline';
 import {
   listAppSourceFiles,
   patchAppSourceFile,
@@ -119,6 +134,7 @@ export function buildToolDeclarations(enabledTools: {
   memory: boolean;
   mcp: boolean;
   allowedToolNames?: string[];
+  isolatedLabId?: string;
 }): {
   declarations: FunctionDeclaration[];
   mcpMap: Map<string, { serverId: string; serverName: string; toolName: string }>;
@@ -582,7 +598,53 @@ export function buildToolDeclarations(enabledTools: {
           type: Type.OBJECT,
           properties: {},
         },
-      }
+      },
+      ...(enabledTools.isolatedLabId
+        ? [
+            {
+              name: 'lab_save_verified_intel',
+              description:
+                'Registra en la memoria CRM aislada del laboratorio a una persona, autor, creador de video, canal, artículo o competidor con sus datos VERIFICADOS (sin inventar correos ni teléfonos) y su relación con otra entidad. Si faltan email/teléfono públicos, devuelve needsExtraSearch=true para que hagas una búsqueda web extra.',
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  kind: {
+                    type: Type.STRING,
+                    enum: ['persona', 'creador', 'canal', 'articulo', 'video', 'competidor', 'organizacion'],
+                    description: 'Tipo de entidad o fuente investigada.',
+                  },
+                  name: {
+                    type: Type.STRING,
+                    description: 'Nombre real del autor, creador, persona, empresa competidora o título.',
+                  },
+                  sourceUrl: { type: Type.STRING, description: 'URL de la fuente o video investigado.' },
+                  sourceTitle: { type: Type.STRING, description: 'Título del artículo, video o sitio.' },
+                  rawText: {
+                    type: Type.STRING,
+                    description: 'Extracto real del contenido web para extraer automáticamente correo, teléfono, canal o suscriptores verificados.',
+                  },
+                  email: { type: Type.STRING, description: 'Correo público verificado (solo si existe en la fuente; nunca inventar).' },
+                  phone: { type: Type.STRING, description: 'Teléfono público verificado (solo si existe en la fuente; nunca inventar).' },
+                  channelName: { type: Type.STRING, description: 'Nombre del canal (para videos/creadores).' },
+                  subscribersCount: { type: Type.STRING, description: 'Cantidad verificada de suscriptores.' },
+                  website: { type: Type.STRING, description: 'Sitio web oficial.' },
+                  socialHandle: { type: Type.STRING, description: 'Usuario o handle público (@...).' },
+                  notes: { type: Type.STRING, description: 'Resumen o análisis de competencia/fuente.' },
+                  relatedToName: { type: Type.STRING, description: 'Nombre de entidad relacionada (ej. artículo o canal).' },
+                  relatedToKind: {
+                    type: Type.STRING,
+                    enum: ['persona', 'creador', 'canal', 'articulo', 'video', 'competidor', 'organizacion'],
+                  },
+                  relationType: {
+                    type: Type.STRING,
+                    enum: ['autor_de', 'creador_de', 'competidor_de', 'contacto_de', 'pertenece_a', 'referenciado_en'],
+                  },
+                },
+                required: ['kind', 'name'],
+              },
+            } as FunctionDeclaration,
+          ]
+        : [])
     );
   }
 
@@ -653,6 +715,7 @@ function snapshotWorkspaceMediaMtimes(baseDir: string): Map<string, number> {
 export interface ToolExecutionOptions {
   sandboxPolicy?: RoleSandboxPolicy;
   scopedOutputDir?: string;
+  isolatedLabId?: string;
   onSecurityBlock?: (reason: string, toolName: string) => void;
   onDelegate?: (payload: { targetRoleId: string; reason: string; subtask: string }) => void;
 }
@@ -1158,7 +1221,10 @@ export async function executeToolCall(
 
     if (name === 'memory_list') {
       const category = typeof args.category === 'string' ? args.category : 'todas';
-      const all = filterMemoryEntries(listMemories(), '', category);
+      const sourceList = options?.isolatedLabId
+        ? listLabMemories(options.isolatedLabId)
+        : listMemories();
+      const all = filterMemoryEntries(sourceList, '', category);
       const compact = all.map((m) => ({
         key: m.key,
         category: m.category,
@@ -1168,7 +1234,7 @@ export async function executeToolCall(
       }));
       return {
         ok: true,
-        summary: `${compact.length} entrada(s) en memoria`,
+        summary: `${compact.length} entrada(s) en memoria${options?.isolatedLabId ? ' del laboratorio' : ''}`,
         output: JSON.stringify(compact, null, 2),
         payload: { memories: compact },
       };
@@ -1176,7 +1242,9 @@ export async function executeToolCall(
 
     if (name === 'memory_read') {
       const key = String(args.key || '');
-      const found = getMemoryByKey(key);
+      const found = options?.isolatedLabId
+        ? getLabMemoryByKey(options.isolatedLabId, key)
+        : getMemoryByKey(key);
       if (!found) {
         return {
           ok: false,
@@ -1231,6 +1299,28 @@ export async function executeToolCall(
       const content = String(args.content || '');
       const category = typeof args.category === 'string' ? args.category : 'general';
       const tags = Array.isArray(args.tags) ? args.tags.map(String) : [];
+      if (options?.isolatedLabId) {
+        const saved = upsertLabMemory(options.isolatedLabId, {
+          key,
+          content,
+          category,
+          tags,
+          source: 'agente',
+        });
+        await syncLabMemoryToGraph(options.isolatedLabId, {
+          key: saved.key,
+          category: saved.category,
+          content: saved.content,
+          tags: saved.tags,
+          source: 'agente',
+        });
+        return {
+          ok: true,
+          summary: `Memoria aislada del Lab guardada: ${saved.key}`,
+          output: JSON.stringify(saved, null, 2),
+          payload: { saved: true, entry: saved, isolatedLabId: options.isolatedLabId },
+        };
+      }
       const saved = upsertMemory({
         key,
         content,
@@ -1255,7 +1345,10 @@ export async function executeToolCall(
 
     if (name === 'memory_search') {
       const query = String(args.query || '');
-      const matches = filterMemoryEntries(listMemories(), query, 'todas');
+      const sourceList = options?.isolatedLabId
+        ? listLabMemories(options.isolatedLabId)
+        : listMemories();
+      const matches = filterMemoryEntries(sourceList, query, 'todas');
       return {
         ok: true,
         summary: `${matches.length} coincidencia(s) para "${query}"`,
@@ -1266,7 +1359,9 @@ export async function executeToolCall(
 
     if (name === 'memory_delete') {
       const key = String(args.key || '');
-      const deleted = deleteMemory(key);
+      const deleted = options?.isolatedLabId
+        ? deleteLabMemory(options.isolatedLabId, key)
+        : deleteMemory(key);
       return {
         ok: deleted,
         summary: deleted ? `Memoria eliminada: ${key}` : `No existía: ${key}`,
@@ -1276,6 +1371,33 @@ export async function executeToolCall(
     }
 
     if (name === 'memory_graph_upsert_node') {
+      if (options?.isolatedLabId) {
+        const node = await mutateLabGraphNode(options.isolatedLabId, {
+          key: String(args.key || ''),
+          label: typeof args.label === 'string' ? args.label : undefined,
+          kind: (args.kind as TemporalNodeKind) || undefined,
+          summary: String(args.summary || ''),
+          state: (args.state as TemporalNodeState) || undefined,
+          ownerAgent: 'agente',
+          expectedVersion:
+            typeof args.expectedVersion === 'number' ? args.expectedVersion : undefined,
+        });
+        let linkedEdge: unknown = null;
+        if (typeof args.relationToKey === 'string' && args.relationToKey.trim()) {
+          linkedEdge = await mutateLabGraphEdge(options.isolatedLabId, {
+            fromKeyOrId: node.key,
+            toKeyOrId: args.relationToKey.trim(),
+            relation: (args.relationType as TemporalEdgeRelation) || 'related_to',
+            actor: 'agente',
+          }).catch(() => null);
+        }
+        return {
+          ok: true,
+          summary: `Nodo Lab ${node.key} -> v${node.version} [${node.state}]`,
+          output: JSON.stringify({ node, linkedEdge }, null, 2),
+          payload: { node, linkedEdge },
+        };
+      }
       const node = await mutateTemporalNode({
         key: String(args.key || ''),
         label: typeof args.label === 'string' ? args.label : undefined,
@@ -1304,7 +1426,9 @@ export async function executeToolCall(
     }
 
     if (name === 'memory_graph_query') {
-      const snap = readHybridGraph();
+      const snap = options?.isolatedLabId
+        ? readLabGraph(options.isolatedLabId)
+        : readHybridGraph();
       const q = typeof args.filterKey === 'string' ? args.filterKey.trim().toLowerCase() : '';
       const activeNodes = snap.nodes
         .filter((n) => n.validTo === null)
@@ -1315,12 +1439,88 @@ export async function executeToolCall(
         edges: snap.edges.filter((e) => e.validTo === null).slice(0, 25),
         proposedDreamActions: snap.dreamActions.filter((a) => a.status === 'proposed'),
         recentEvents: snap.events.slice(0, 8),
+        ...(options?.isolatedLabId ? { crmIntel: listLabIntel(options.isolatedLabId) } : {}),
       };
       return {
         ok: true,
-        summary: `Grafo Temporal: ${activeNodes.length} nodos activos`,
+        summary: `Grafo Temporal${options?.isolatedLabId ? ' (Lab)' : ''}: ${activeNodes.length} nodos activos`,
         output: JSON.stringify(payload, null, 2),
         payload,
+      };
+    }
+
+    if (name === 'lab_save_verified_intel') {
+      if (!options?.isolatedLabId) {
+        return {
+          ok: false,
+          summary: 'lab_save_verified_intel solo aplica dentro de un laboratorio aislado',
+          output: 'Esta herramienta requiere un laboratorio activo.',
+          payload: { ok: false },
+        };
+      }
+      const rawText = typeof args.rawText === 'string' ? args.rawText : '';
+      const sourceUrl = typeof args.sourceUrl === 'string' ? args.sourceUrl : undefined;
+      const sourceTitle = typeof args.sourceTitle === 'string' ? args.sourceTitle : undefined;
+      const extracted = extractVerifiedSourceContacts({
+        rawText,
+        sourceUrl,
+        sourceTitle,
+        kind: (args.kind as 'persona' | 'creador' | 'canal' | 'articulo' | 'video' | 'competidor' | 'organizacion') || undefined,
+        fallbackName: typeof args.name === 'string' ? args.name : undefined,
+      });
+
+      const saved = await upsertLabIntelEntity(options.isolatedLabId, {
+        kind: (args.kind as 'persona' | 'creador' | 'canal' | 'articulo' | 'video' | 'competidor' | 'organizacion') || extracted.kind,
+        name: String(args.name || extracted.name),
+        email: typeof args.email === 'string' && args.email.trim() ? args.email : extracted.email,
+        phone: typeof args.phone === 'string' && args.phone.trim() ? args.phone : extracted.phone,
+        channelName: typeof args.channelName === 'string' && args.channelName.trim() ? args.channelName : extracted.channelName,
+        subscribersCount: typeof args.subscribersCount === 'string' && args.subscribersCount.trim() ? args.subscribersCount : extracted.subscribersCount,
+        website: typeof args.website === 'string' && args.website.trim() ? args.website : extracted.website,
+        socialHandle: typeof args.socialHandle === 'string' && args.socialHandle.trim() ? args.socialHandle : extracted.socialHandle,
+        sourceUrl: sourceUrl || extracted.sourceUrl,
+        sourceTitle: sourceTitle || extracted.sourceTitle,
+        notes: typeof args.notes === 'string' ? args.notes : undefined,
+      });
+
+      let createdRel = null;
+      if (typeof args.relatedToName === 'string' && args.relatedToName.trim()) {
+        const target = await upsertLabIntelEntity(options.isolatedLabId, {
+          kind: (args.relatedToKind as 'persona' | 'creador' | 'canal' | 'articulo' | 'video' | 'competidor' | 'organizacion') || 'articulo',
+          name: args.relatedToName.trim(),
+          sourceUrl,
+          sourceTitle,
+        });
+        createdRel = await addLabIntelRelation(options.isolatedLabId, {
+          fromEntityId: saved.id,
+          toEntityId: target.id,
+          relationType: (args.relationType as 'autor_de' | 'creador_de' | 'competidor_de' | 'contacto_de' | 'pertenece_a' | 'referenciado_en') || 'referenciado_en',
+          evidenceUrl: sourceUrl,
+        });
+      }
+
+      const missing = [];
+      if (!saved.email) missing.push('email');
+      if (!saved.phone) missing.push('phone');
+      const needsExtraSearch = missing.length > 0;
+
+      return {
+        ok: true,
+        summary: `CRM Lab guardado (verificado): ${saved.name} [${saved.verifiedFields.join(', ')}]`,
+        output: JSON.stringify(
+          {
+            entity: saved,
+            relation: createdRel,
+            missingContactFields: missing,
+            needsExtraSearch,
+            guidance: needsExtraSearch
+              ? 'Faltan datos de contacto público (email/teléfono). Si aún no hiciste búsqueda web adicional para ese autor/canal/empresa, ejecuta mcp__drive_sys_mcp__web_search buscando contacto oficial público y luego vuelve a guardar solo datos reales verificados.'
+              : 'Contacto verificado completo.',
+          },
+          null,
+          2
+        ),
+        payload: { entity: saved, relation: createdRel, needsExtraSearch, missingContactFields: missing },
       };
     }
 
@@ -1446,6 +1646,7 @@ export async function runGeminiAgentTurn(params: {
   allowedToolNames?: string[];
   sandboxPolicy?: RoleSandboxPolicy;
   scopedOutputDir?: string;
+  isolatedLabId?: string;
   skipHandoffBrief?: boolean;
   onSecurityBlock?: (reason: string, toolName: string) => void;
   onDelegate?: (payload: { targetRoleId: string; reason: string; subtask: string }) => void;
@@ -1460,12 +1661,19 @@ export async function runGeminiAgentTurn(params: {
     const { declarations, mcpMap } = buildToolDeclarations({
       ...effectiveEnabled,
       allowedToolNames: params.allowedToolNames ?? params.sandboxPolicy?.allowedToolNames,
+      isolatedLabId: params.isolatedLabId,
     });
 
-    // Inject Hybrid Temporal Graph + Dreaming Handoff brief unless caller provides structured SSOT contracts
+    // Inject Hybrid Temporal Graph + Dreaming Handoff brief (isolated per lab if isolatedLabId is set!)
     const handoffBrief = params.skipHandoffBrief
       ? ''
-      : buildAgentHandoffBrief(readHybridGraph(), listMemories(), 8);
+      : params.isolatedLabId
+        ? buildAgentHandoffBrief(
+            readLabGraph(params.isolatedLabId),
+            listLabMemories(params.isolatedLabId),
+            8
+          )
+        : buildAgentHandoffBrief(readHybridGraph(), listMemories(), 8);
 
     const fullSystemInstruction = [
       buildHostEmbodimentManifest({ compact: false }),
@@ -1494,6 +1702,7 @@ export async function runGeminiAgentTurn(params: {
     });
 
     const traces: ToolExecutionTrace[] = [];
+    const failureTracker = new CognitiveFailureTracker();
     const maxSteps = 12;
     let finalText = '';
 
@@ -1539,6 +1748,7 @@ export async function runGeminiAgentTurn(params: {
       }
 
       const responseParts: Part[] = [];
+      let pendingStrategyDirective = '';
 
       for (const fc of functionCalls) {
         const callName = fc.name || 'unknown_tool';
@@ -1564,6 +1774,7 @@ export async function runGeminiAgentTurn(params: {
         const result = await executeToolCall(callName, callArgs, mcpMap, {
           sandboxPolicy: params.sandboxPolicy,
           scopedOutputDir: params.scopedOutputDir,
+          isolatedLabId: params.isolatedLabId,
           onSecurityBlock: params.onSecurityBlock,
           onDelegate: params.onDelegate,
         });
@@ -1585,6 +1796,24 @@ export async function runGeminiAgentTurn(params: {
           data: { trace },
         });
 
+        if (result.ok) {
+          failureTracker.recordSuccess();
+        } else {
+          const pivot = failureTracker.recordFailure({
+            toolName: callName,
+            signature: `${callName}:${JSON.stringify(callArgs).slice(0, 160)}`,
+            reason: `${result.summary} ${result.output.slice(0, 140)}`,
+            step,
+          });
+          if (pivot.shouldPivot) {
+            pendingStrategyDirective = pivot.directive;
+            params.onEvent({
+              type: 'status',
+              data: { message: pivot.summaryLabel },
+            });
+          }
+        }
+
         responseParts.push({
           functionResponse: {
             id: fc.id,
@@ -1595,6 +1824,10 @@ export async function runGeminiAgentTurn(params: {
         if (result.extraParts) {
           responseParts.push(...result.extraParts);
         }
+      }
+
+      if (pendingStrategyDirective) {
+        responseParts.push({ text: pendingStrategyDirective });
       }
 
       contents.push({

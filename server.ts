@@ -19,6 +19,15 @@ import {
 } from './server/hotPatchTools';
 import { runLocalAgentTurn } from './server/localAgent';
 import {
+  clearWebLlmCookies,
+  getAvailableWebBrowsers,
+  getWebLlmCookiesStatus,
+  installPlaywrightFirefox,
+  runWebLlmAgentTurn,
+  saveWebLlmCookies,
+} from './server/webLlmAgent';
+import { isWebModelId, resolveDefaultWebConfigForModel } from './src/lib/labEngine';
+import {
   clearYouTubeCookies,
   collectHostSnapshot,
   saveYouTubeCookies,
@@ -80,28 +89,48 @@ import { runStressBenchmarkSuite } from './server/stressBenchmarks';
 import {
   applyDefaultModelToOrgChart,
   cleanLabTempCache,
+  enrichAndSaveLabIntel,
   executeLabSceneWithAgent,
   executeLabTaskWithParallelTeam,
   generateNewLabEnterprise,
   getLabResourcesSnapshot,
+  hireTaskTemporaryRole,
   listLabSummaries,
   manageLabExternalTool,
   planLabFromTaskPrompt,
   postLabChannelMessage,
   readLabEnterprise,
   recordLabTacitLearning,
+  removeTaskTemporaryRole,
   respawnStatelessRoleInTask,
+  runLabBusinessChatTurn,
   runLabCoordinationAudit,
   seedAndSelectCodigoCosmosLab,
   selectActiveLab,
   updateLabRoleModel,
   updateLabScene,
   updateRolePlaybook,
+  updateTaskTimeline,
 } from './server/labEngine';
+import {
+  addLabIntelRelation,
+  clearLabChatMessages,
+  deleteLabIntelEntity,
+  deleteLabMemory,
+  getLabIsolatedState,
+  listLabIntel,
+  listLabMemories,
+  readLabGraph,
+  syncLabMemoryToGraph,
+  upsertLabMemory,
+} from './server/labMemoryStore';
 import { generateVoiceoverFile, type GeminiTtsVoice } from './server/ttsGenerator';
 import type {
   ChannelMessage,
   ChatMessage,
+  LabIntelEntityKind,
+  LabIntelRelationType,
+  LabTimelineClip,
   LocalModelId,
   McpServerConfig,
   ModelId,
@@ -110,6 +139,7 @@ import type {
   TemporalEdgeRelation,
   TemporalNodeKind,
   TemporalNodeState,
+  WebLlmConfig,
 } from './src/types';
 
 const PORT = 3000;
@@ -208,10 +238,21 @@ async function startServer() {
       res.status(404).json({ error: 'Sesión no encontrada' });
       return;
     }
+    const nextModel =
+      typeof req.body?.model === 'string' && req.body.model.trim()
+        ? (req.body.model.trim() as ModelId)
+        : existing.model;
+    const nextWebConfig =
+      req.body?.webLlmConfig && typeof req.body.webLlmConfig === 'object'
+        ? resolveDefaultWebConfigForModel(nextModel, req.body.webLlmConfig as Partial<WebLlmConfig>)
+        : isWebModelId(nextModel)
+          ? resolveDefaultWebConfigForModel(nextModel, existing.webLlmConfig)
+          : existing.webLlmConfig;
     const updated = saveSession({
       ...existing,
       title: typeof req.body?.title === 'string' ? req.body.title : existing.title,
-      model: req.body?.model || existing.model,
+      model: nextModel,
+      webLlmConfig: nextWebConfig,
       systemInstruction:
         typeof req.body?.systemInstruction === 'string'
           ? req.body.systemInstruction
@@ -244,13 +285,16 @@ async function startServer() {
       session = createDefaultSession(prompt.slice(0, 42));
     }
 
-    if (
-      model === 'local-qwen3.5-2b-heretic' ||
-      model === 'local-qwen2.5-1.5b' ||
-      model === 'gemini-4-hydrogen' ||
-      model === 'gemini-3.1-flash-lite'
-    ) {
-      session.model = model;
+    if (typeof model === 'string' && model.trim()) {
+      session.model = model.trim() as ModelId;
+    }
+    if (req.body?.webLlmConfig && typeof req.body.webLlmConfig === 'object') {
+      session.webLlmConfig = resolveDefaultWebConfigForModel(
+        session.model,
+        req.body.webLlmConfig as Partial<WebLlmConfig>
+      );
+    } else if (isWebModelId(session.model) && !session.webLlmConfig) {
+      session.webLlmConfig = resolveDefaultWebConfigForModel(session.model);
     }
     if (typeof systemInstruction === 'string') {
       session.systemInstruction = systemInstruction;
@@ -297,9 +341,10 @@ async function startServer() {
 
     try {
       const { text, traces } =
-        session.model.startsWith('local-')
-          ? await runLocalAgentTurn({
-              model: (session.model as LocalModelId) || DEFAULT_LOCAL_MODEL_ID,
+        isWebModelId(session.model)
+          ? await runWebLlmAgentTurn({
+              model: session.model,
+              webLlmConfig: session.webLlmConfig,
               systemInstruction: session.systemInstruction,
               historyMessages: historyBefore,
               userPrompt: prompt,
@@ -308,16 +353,27 @@ async function startServer() {
                 sendSse(evt.type, evt.data);
               },
             })
-          : await runGeminiAgentTurn({
-              model: session.model,
-              systemInstruction: session.systemInstruction,
-              historyMessages: historyBefore,
-              userPrompt: prompt,
-              enabledTools: session.enabledTools,
-              onEvent: (evt) => {
-                sendSse(evt.type, evt.data);
-              },
-            });
+          : session.model.startsWith('local-')
+            ? await runLocalAgentTurn({
+                model: (session.model as LocalModelId) || DEFAULT_LOCAL_MODEL_ID,
+                systemInstruction: session.systemInstruction,
+                historyMessages: historyBefore,
+                userPrompt: prompt,
+                enabledTools: session.enabledTools,
+                onEvent: (evt) => {
+                  sendSse(evt.type, evt.data);
+                },
+              })
+            : await runGeminiAgentTurn({
+                model: session.model,
+                systemInstruction: session.systemInstruction,
+                historyMessages: historyBefore,
+                userPrompt: prompt,
+                enabledTools: session.enabledTools,
+                onEvent: (evt) => {
+                  sendSse(evt.type, evt.data);
+                },
+              });
 
       const assistantMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -496,13 +552,24 @@ async function startServer() {
         lab: snap.lab,
         computerResources: snap.computerResources,
         labs: listLabSummaries(),
+        isolatedState: getLabIsolatedState(snap.lab.id, snap.lab.orgChart),
       });
     } catch {
+      const fallbackLab = readLabEnterprise();
       res.json({
-        lab: readLabEnterprise(),
+        lab: fallbackLab,
         labs: listLabSummaries(),
+        isolatedState: getLabIsolatedState(fallbackLab.id, fallbackLab.orgChart),
       });
     }
+  });
+
+  app.get('/api/lab/workspace-state', (_req, res) => {
+    const lab = readLabEnterprise();
+    res.json({
+      lab,
+      state: getLabIsolatedState(lab.id, lab.orgChart),
+    });
   });
 
   app.get('/api/lab/resources', async (_req, res) => {
@@ -531,7 +598,11 @@ async function startServer() {
     }
     try {
       const lab = selectActiveLab(labId);
-      res.json({ lab, labs: listLabSummaries() });
+      res.json({
+        lab,
+        labs: listLabSummaries(),
+        isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+      });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -552,6 +623,7 @@ async function startServer() {
       res.status(201).json({
         lab,
         labs: listLabSummaries(),
+        isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
         hybridMemory: readHybridGraph(),
         dreamStatus: getDreamEngineStatus(),
       });
@@ -565,12 +637,20 @@ async function startServer() {
       typeof req.body?.defaultModel === 'string' ? (req.body.defaultModel.trim() as ModelId) : '';
     const parallelMode =
       req.body?.parallelMode === 'secuencial' ? 'secuencial' : 'paralelo';
+    const defaultWebLlmConfig =
+      req.body?.defaultWebLlmConfig && typeof req.body.defaultWebLlmConfig === 'object'
+        ? (req.body.defaultWebLlmConfig as Partial<WebLlmConfig>)
+        : undefined;
     if (!defaultModel) {
       res.status(400).json({ error: 'Debes especificar el modelo LLM por defecto.' });
       return;
     }
     try {
-      const lab = await applyDefaultModelToOrgChart({ defaultModel, parallelMode });
+      const lab = await applyDefaultModelToOrgChart({
+        defaultModel,
+        parallelMode,
+        defaultWebLlmConfig,
+      });
       res.json({
         lab,
         labs: listLabSummaries(),
@@ -591,8 +671,16 @@ async function startServer() {
       typeof req.body?.overrideDefaultModel === 'string' && req.body.overrideDefaultModel.trim()
         ? (req.body.overrideDefaultModel.trim() as ModelId)
         : undefined;
+    const overrideWebLlmConfig =
+      req.body?.overrideWebLlmConfig && typeof req.body.overrideWebLlmConfig === 'object'
+        ? (req.body.overrideWebLlmConfig as Partial<WebLlmConfig>)
+        : undefined;
     try {
-      const out = await planLabFromTaskPrompt({ prompt, overrideDefaultModel });
+      const out = await planLabFromTaskPrompt({
+        prompt,
+        overrideDefaultModel,
+        overrideWebLlmConfig,
+      });
       res.json({
         lab: out.lab,
         wavePlan: out.wavePlan,
@@ -629,6 +717,7 @@ async function startServer() {
         lab: out.lab,
         task: out.task,
         labs: listLabSummaries(),
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
         hybridMemory: readHybridGraph(),
         files: listWorkspaceFiles(),
       });
@@ -649,6 +738,10 @@ async function startServer() {
     const overrideDefaultModel =
       typeof req.body?.overrideDefaultModel === 'string' && req.body.overrideDefaultModel.trim()
         ? (req.body.overrideDefaultModel.trim() as ModelId)
+        : undefined;
+    const overrideWebLlmConfig =
+      req.body?.overrideWebLlmConfig && typeof req.body.overrideWebLlmConfig === 'object'
+        ? (req.body.overrideWebLlmConfig as Partial<WebLlmConfig>)
         : undefined;
     const appendToScenes = req.body?.appendToScenes !== false;
 
@@ -674,6 +767,7 @@ async function startServer() {
         executionMode,
         useDefaultModel,
         overrideDefaultModel,
+        overrideWebLlmConfig,
         appendToScenes,
         onEvent: (evt) => sendSse(evt.type, evt.data),
       });
@@ -681,6 +775,7 @@ async function startServer() {
         lab: out.lab,
         labs: listLabSummaries(),
         task: out.task,
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
         hybridMemory: out.hybridMemory,
         dreamStatus: getDreamEngineStatus(),
         files: listWorkspaceFiles(),
@@ -717,6 +812,10 @@ async function startServer() {
             : undefined,
         systemPrompt:
           typeof req.body?.systemPrompt === 'string' ? req.body.systemPrompt : undefined,
+        webLlmConfig:
+          req.body?.webLlmConfig && typeof req.body.webLlmConfig === 'object'
+            ? (req.body.webLlmConfig as Partial<WebLlmConfig>)
+            : undefined,
       });
       res.json({ lab, labs: listLabSummaries() });
     } catch (err) {
@@ -753,6 +852,10 @@ async function startServer() {
       typeof req.body?.roleId === 'string' ? req.body.roleId : undefined;
     const modelOverride =
       typeof req.body?.model === 'string' ? (req.body.model as ModelId) : undefined;
+    const webLlmConfig =
+      req.body?.webLlmConfig && typeof req.body.webLlmConfig === 'object'
+        ? (req.body.webLlmConfig as Partial<WebLlmConfig>)
+        : undefined;
     const extraInstruction =
       typeof req.body?.extraInstruction === 'string' ? req.body.extraInstruction : undefined;
 
@@ -777,6 +880,7 @@ async function startServer() {
         sceneId: req.params.sceneId,
         roleIdOverride,
         modelOverride,
+        webLlmConfig,
         extraInstruction,
         onEvent: (evt) => sendSse(evt.type, evt.data),
       });
@@ -784,6 +888,7 @@ async function startServer() {
         lab: out.lab,
         text: out.text,
         traces: out.traces,
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
         hybridMemory: out.hybridMemory,
         dreamStatus: getDreamEngineStatus(),
         files: listWorkspaceFiles(),
@@ -930,6 +1035,267 @@ async function startServer() {
     }
   });
 
+  // --- Lab Isolated Chat, Memories, Verified CRM Intel, Hiring & CapCut Timeline ---
+  app.post('/api/lab/chat', async (req, res) => {
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'El mensaje para el chat del laboratorio no puede estar vacío.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const sendSse = (event: string, payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    try {
+      const out = await runLabBusinessChatTurn({
+        prompt,
+        model:
+          typeof req.body?.model === 'string' && req.body.model.trim()
+            ? (req.body.model.trim() as ModelId)
+            : undefined,
+        webLlmConfig:
+          req.body?.webLlmConfig && typeof req.body.webLlmConfig === 'object'
+            ? (req.body.webLlmConfig as Partial<WebLlmConfig>)
+            : undefined,
+        roleId: typeof req.body?.roleId === 'string' ? req.body.roleId : undefined,
+        enabledTools:
+          req.body?.enabledTools && typeof req.body.enabledTools === 'object'
+            ? {
+                bash: Boolean(req.body.enabledTools.bash),
+                memory: Boolean(req.body.enabledTools.memory),
+                mcp: Boolean(req.body.enabledTools.mcp),
+              }
+            : undefined,
+        onEvent: (evt) => sendSse(evt.type, evt.data),
+      });
+      sendSse('done', {
+        text: out.text,
+        traces: out.traces,
+        lab: out.lab,
+        isolatedState: out.state,
+        messages: out.messages,
+        files: listWorkspaceFiles(),
+      });
+    } catch (err) {
+      sendSse('error', { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      clearInterval(heartbeat);
+      res.end();
+    }
+  });
+
+  app.delete('/api/lab/chat', async (_req, res) => {
+    const lab = readLabEnterprise();
+    await clearLabChatMessages(lab.id);
+    res.json({ isolatedState: getLabIsolatedState(lab.id, lab.orgChart) });
+  });
+
+  app.post('/api/lab/memories', async (req, res) => {
+    const lab = readLabEnterprise();
+    const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!key || !content) {
+      res.status(400).json({ error: 'Clave y contenido son obligatorios.' });
+      return;
+    }
+    const tags = Array.isArray(req.body?.tags)
+      ? req.body.tags.map(String).filter(Boolean)
+      : typeof req.body?.tags === 'string'
+        ? req.body.tags
+            .split(',')
+            .map((t: string) => t.trim())
+            .filter(Boolean)
+        : [];
+    const entry = await upsertLabMemory(lab.id, {
+      key,
+      category: typeof req.body?.category === 'string' ? req.body.category.trim() : 'negocio',
+      content,
+      tags,
+      source: 'usuario',
+    });
+    await syncLabMemoryToGraph(lab.id, {
+      key: entry.key,
+      category: entry.category,
+      content: entry.content,
+      tags: entry.tags,
+      source: 'usuario',
+    }).catch(() => undefined);
+    res.status(201).json({
+      entry,
+      memories: listLabMemories(lab.id),
+      graph: readLabGraph(lab.id),
+      isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+    });
+  });
+
+  app.delete('/api/lab/memories/:id', async (req, res) => {
+    const lab = readLabEnterprise();
+    const ok = await deleteLabMemory(lab.id, req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Memoria aislada no encontrada en este laboratorio.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+    });
+  });
+
+  app.get('/api/lab/intel', (_req, res) => {
+    const lab = readLabEnterprise();
+    res.json({
+      ...listLabIntel(lab.id),
+      isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+    });
+  });
+
+  app.post('/api/lab/intel', async (req, res) => {
+    try {
+      const out = await enrichAndSaveLabIntel({
+        id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+        kind: (req.body?.kind as LabIntelEntityKind) || undefined,
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        roleOrCategory:
+          typeof req.body?.roleOrCategory === 'string' ? req.body.roleOrCategory : undefined,
+        email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : undefined,
+        channelName: typeof req.body?.channelName === 'string' ? req.body.channelName : undefined,
+        subscribersCount:
+          typeof req.body?.subscribersCount === 'string' ? req.body.subscribersCount : undefined,
+        website: typeof req.body?.website === 'string' ? req.body.website : undefined,
+        socialHandle:
+          typeof req.body?.socialHandle === 'string' ? req.body.socialHandle : undefined,
+        sourceUrl: typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl : undefined,
+        sourceTitle: typeof req.body?.sourceTitle === 'string' ? req.body.sourceTitle : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+        rawText: typeof req.body?.rawText === 'string' ? req.body.rawText : undefined,
+        autoSearchMissing: req.body?.autoSearchMissing !== false,
+        relatedToId: typeof req.body?.relatedToId === 'string' ? req.body.relatedToId : undefined,
+        relationType: (req.body?.relationType as LabIntelRelationType) || undefined,
+        relationNote:
+          typeof req.body?.relationNote === 'string' ? req.body.relationNote : undefined,
+      });
+      res.status(201).json({
+        ...out,
+        isolatedState: out.state,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/lab/intel/:entityId', async (req, res) => {
+    const lab = readLabEnterprise();
+    const ok = await deleteLabIntelEntity(lab.id, req.params.entityId);
+    if (!ok) {
+      res.status(404).json({ error: 'Registro de CRM no encontrado en este laboratorio.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+    });
+  });
+
+  app.post('/api/lab/intel/relations', async (req, res) => {
+    const fromEntityId =
+      typeof req.body?.fromEntityId === 'string' ? req.body.fromEntityId.trim() : '';
+    const toEntityId =
+      typeof req.body?.toEntityId === 'string' ? req.body.toEntityId.trim() : '';
+    const relationType =
+      (req.body?.relationType as LabIntelRelationType) || 'contacto_de';
+    if (!fromEntityId || !toEntityId) {
+      res.status(400).json({ error: 'Se requieren fromEntityId y toEntityId.' });
+      return;
+    }
+    try {
+      const lab = readLabEnterprise();
+      const relation = await addLabIntelRelation(lab.id, {
+        fromEntityId,
+        toEntityId,
+        relationType,
+        evidenceUrl:
+          typeof req.body?.evidenceUrl === 'string' ? req.body.evidenceUrl : undefined,
+        note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      });
+      res.status(201).json({
+        relation,
+        isolatedState: getLabIsolatedState(lab.id, lab.orgChart),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/tasks/:taskId/hire', async (req, res) => {
+    try {
+      const out = await hireTaskTemporaryRole(req.params.taskId, {
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        title: typeof req.body?.title === 'string' ? req.body.title : '',
+        specialty: typeof req.body?.specialty === 'string' ? req.body.specialty : undefined,
+        assignedModel:
+          typeof req.body?.assignedModel === 'string'
+            ? (req.body.assignedModel as ModelId)
+            : undefined,
+        startSec: typeof req.body?.startSec === 'number' ? req.body.startSec : undefined,
+        durationSec:
+          typeof req.body?.durationSec === 'number' ? req.body.durationSec : undefined,
+      });
+      res.status(201).json({
+        ...out,
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/lab/tasks/:taskId/hire/:roleId', async (req, res) => {
+    try {
+      const out = await removeTaskTemporaryRole(req.params.taskId, req.params.roleId);
+      res.json({
+        ...out,
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/lab/tasks/:taskId/timeline', async (req, res) => {
+    try {
+      const clips = Array.isArray(req.body?.clips)
+        ? (req.body.clips as LabTimelineClip[])
+        : [];
+      const out = await updateTaskTimeline(req.params.taskId, {
+        totalDurationSec:
+          typeof req.body?.totalDurationSec === 'number'
+            ? req.body.totalDurationSec
+            : undefined,
+        clips,
+      });
+      res.json({
+        ...out,
+        isolatedState: getLabIsolatedState(out.lab.id, out.lab.orgChart),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // --- Bash & Workspace Files ---
   app.get('/api/bash/history', (_req, res) => {
     res.json({ history: getBashHistory(), workspaceDir: WORKSPACE_DIR });
@@ -1062,6 +1428,34 @@ async function startServer() {
   app.delete('/api/system/yt-cookies', (_req, res) => {
     const result = clearYouTubeCookies();
     res.json({ ...result, host: collectHostSnapshot() });
+  });
+
+  app.get('/api/system/web-cookies', (_req, res) => {
+    res.json(getWebLlmCookiesStatus());
+  });
+
+  app.post('/api/system/web-cookies', (req, res) => {
+    const cookiesText = typeof req.body?.cookiesText === 'string' ? req.body.cookiesText : '';
+    try {
+      const result = saveWebLlmCookies(cookiesText);
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/system/web-cookies', (_req, res) => {
+    const result = clearWebLlmCookies();
+    res.json({ ...result, ...getWebLlmCookiesStatus() });
+  });
+
+  app.get('/api/system/web-browsers', (_req, res) => {
+    res.json({ browsers: getAvailableWebBrowsers() });
+  });
+
+  app.post('/api/system/web-browsers/install-firefox', async (_req, res) => {
+    const result = await installPlaywrightFirefox();
+    res.status(result.ok ? 200 : 500).json(result);
   });
 
   app.post('/api/workspace/file', (req, res) => {

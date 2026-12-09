@@ -65,7 +65,7 @@ export function TopBar({ activeTab, onSelectTab, onNewSession }: TopBarProps) {
 
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden flex items-center gap-4 px-4 border-t border-slate-100 overflow-x-auto"
+        className="md:hidden flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1 border-t border-slate-100"
       >
         {NAV_TABS.map((tab) => {
           const isActive = activeTab === tab.id;
@@ -75,7 +75,7 @@ export function TopBar({ activeTab, onSelectTab, onNewSession }: TopBarProps) {
               type="button"
               onClick={() => onSelectTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`py-1.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isActive
                   ? 'border-blue-600 text-slate-900'
                   : 'border-transparent text-slate-600'

@@ -25,12 +25,14 @@ import type {
   LabEnterprise,
   LabTaskLaneStatus,
   LabTaskRun,
+  LabTimelineClip,
   ModelId,
   StressBenchmarkBlockId,
   StressBenchmarkSuiteReport,
   ToolExecutionTrace,
 } from '../types';
 import { LabBenchmarksSection } from './LabBenchmarksSection';
+import { LabTimelineEditor } from './LabTimelineEditor';
 import { WorkspaceMediaPreview } from './WorkspaceMediaPreview';
 
 interface LabTasksPanelProps {
@@ -57,6 +59,25 @@ interface LabTasksPanelProps {
   onRespawnTaskRole?: (taskId: string, roleId: string) => Promise<void>;
   onRunCognitiveDiagnostics?: () => Promise<CognitiveDiagnosticReport>;
   onRunStressBenchmarks?: (block?: StressBenchmarkBlockId) => Promise<StressBenchmarkSuiteReport>;
+  onHireTaskRole?: (
+    taskId: string,
+    payload: {
+      name?: string;
+      title: string;
+      specialty?: string;
+      assignedModel?: ModelId;
+      startSec?: number;
+      durationSec?: number;
+    }
+  ) => Promise<void>;
+  onRemoveHiredRole?: (taskId: string, roleId: string) => Promise<void>;
+  onUpdateTimeline?: (
+    taskId: string,
+    payload: {
+      totalDurationSec: number;
+      clips: LabTimelineClip[];
+    }
+  ) => Promise<void>;
 }
 
 function getLaneStatusStyle(status: LabTaskLaneStatus): {
@@ -107,6 +128,9 @@ export function LabTasksPanel({
   onRespawnTaskRole,
   onRunCognitiveDiagnostics,
   onRunStressBenchmarks,
+  onHireTaskRole,
+  onRemoveHiredRole,
+  onUpdateTimeline,
 }: LabTasksPanelProps) {
   const [prompt, setPrompt] = useState(
     'Genera un nuevo video científico 3D vertical sobre cómo viaja un impulso eléctrico entre neuronas (sinapsis 3D) con voz en off en español y escena de cierre.'
@@ -644,11 +668,24 @@ export function LabTasksPanel({
             </div>
           </div>
 
+          {/* CapCut-Style Agent Timeline & Temporary Role Hiring */}
+          <LabTimelineEditor
+            lab={lab}
+            task={displayedTask}
+            disabled={isRunningTask}
+            onHireTaskRole={onHireTaskRole}
+            onRemoveHiredRole={onRemoveHiredRole}
+            onUpdateTimeline={onUpdateTimeline}
+          />
+
           {/* Parallel Role Lanes Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {displayedTask.lanes.map((lane) => {
               const st = getLaneStatusStyle(lane.status);
               const traces = liveTaskTracesByRole[lane.roleId] || [];
+              const isHiredTemp = (displayedTask.hiredRoles || []).some(
+                (r) => r.id === lane.roleId
+              );
               return (
                 <article
                   key={lane.roleId}
@@ -667,7 +704,7 @@ export function LabTasksPanel({
                         {st.label}
                       </span>
                       <span className="font-mono text-slate-500 tabular-nums">
-                        Olea {lane.waveIndex + 1} · {isLocalModelId(lane.assignedModel) ? 'Local' : 'API'}
+                        {isHiredTemp ? 'Temporal' : 'Base'} · Olea {lane.waveIndex + 1} · {isLocalModelId(lane.assignedModel) ? 'Local' : 'API'}
                       </span>
                     </div>
 
@@ -773,14 +810,52 @@ export function LabTasksPanel({
           )}
         </section>
       ) : (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 text-center space-y-2">
-          <Sparkles className="w-5 h-5 text-blue-600 mx-auto" aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-slate-900">
-            Listo para recibir tu primera tarea multi-agente
-          </h3>
-          <p className="text-xs text-slate-500 max-w-xl mx-auto">
-            Escribe qué nuevo video 3D o investigación deseas producir arriba. Todos los puestos del organigrama colaborarán en paralelo respetando los modelos asignados o el modelo por defecto.
-          </p>
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Planificador CapCut de la próxima tarea ({lab.orgChart.length} puestos base)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Vista previa de intervención por segundo y cobertura QA continua (0s al final). Lanza la tarea arriba para editar clips o contratar roles temporales.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <LabTimelineEditor
+            lab={lab}
+            task={{
+              id: 'preview-plan',
+              title: 'Vista previa del plan multi-agente',
+              prompt: prompt || 'Próxima tarea',
+              executionMode,
+              modelStrategy: useDefaultModel ? 'default_compartido' : 'por_puesto',
+              sharedModelUsed: defaultModel,
+              createdAt: new Date().toISOString(),
+              status: 'completado',
+              outputDir: 'preview',
+              parallelBatchSummary: plannedWaves.summary,
+              lanes: lab.orgChart.map((r, idx) => ({
+                roleId: r.id,
+                roleName: r.name,
+                roleTitle: r.title,
+                assignedModel: useDefaultModel ? defaultModel : r.assignedModel,
+                waveIndex: idx,
+                subtaskTitle: r.specialty,
+                objective: r.specialty,
+                expectedArtifact: `${r.id}.md`,
+                artifactPaths: [],
+                status: 'pendiente',
+                traceCount: 0,
+              })),
+              masterArtifactPaths: [],
+              generatedSceneIds: [],
+            }}
+            disabled
+          />
         </section>
       )}
 

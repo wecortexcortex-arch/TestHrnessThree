@@ -23,18 +23,32 @@ import { resolveRoleSandboxPolicy } from '../lib/cognitiveHarness';
 import {
   API_MODEL_PRESETS,
   LOCAL_MODEL_PRESETS,
+  WEB_MODEL_PRESETS,
   isLocalModelId,
+  isWebModelId,
   planParallelExecutionWaves,
+  resolveDefaultWebConfigForModel,
 } from '../lib/labEngine';
-import type { LabEnterprise, ModelId, OrgAgentRole } from '../types';
+import type {
+  LabEnterprise,
+  ModelId,
+  OrgAgentRole,
+  WebBrowserEngine,
+  WebLlmConfig,
+} from '../types';
 
 interface LabMarketAndOrgProps {
   mode: 'identity' | 'org';
   lab: LabEnterprise;
-  onUpdateRoleModel: (roleId: string, model: ModelId) => Promise<void>;
+  onUpdateRoleModel: (
+    roleId: string,
+    model: ModelId,
+    webLlmConfig?: WebLlmConfig
+  ) => Promise<void>;
   onApplyDefaultModel: (
     defaultModel: ModelId,
-    parallelMode: 'paralelo' | 'secuencial'
+    parallelMode: 'paralelo' | 'secuencial',
+    defaultWebLlmConfig?: WebLlmConfig
   ) => Promise<void>;
   onManageTool?: (
     toolId: string,
@@ -48,6 +62,7 @@ interface LabMarketAndOrgProps {
 const KNOWN_MODEL_VALUES = new Set([
   ...API_MODEL_PRESETS.map((m) => m.value),
   ...LOCAL_MODEL_PRESETS.map((m) => m.value),
+  ...WEB_MODEL_PRESETS.map((m) => m.value),
 ]);
 
 export function LabMarketAndOrg({
@@ -86,11 +101,27 @@ export function LabMarketAndOrg({
   );
   const [customDefaultMode, setCustomDefaultMode] = useState<boolean>(false);
   const [customDefaultInput, setCustomDefaultInput] = useState<string>('');
+  const [defaultWebUrl, setDefaultWebUrl] = useState<string>(
+    lab.defaultWebLlmConfig?.url || 'https://www.google.com'
+  );
+  const [defaultWebDesc, setDefaultWebDesc] = useState<string>(
+    lab.defaultWebLlmConfig?.description || 'ir a la seccion IA'
+  );
+  const [defaultWebGov, setDefaultWebGov] = useState<boolean>(
+    lab.defaultWebLlmConfig?.computerGovernance !== false
+  );
+  const [defaultWebEngine, setDefaultWebEngine] = useState<WebBrowserEngine>(
+    lab.defaultWebLlmConfig?.browserEngine || 'auto'
+  );
   const [applyingDefault, setApplyingDefault] = useState(false);
 
-  // Per-role custom API model & playbook editor state
+  // Per-role custom API model, Web LLM config & playbook editor state
   const [customRoleInput, setCustomRoleInput] = useState<string>('');
   const [customRoleEditing, setCustomRoleEditing] = useState<boolean>(false);
+  const [roleWebUrl, setRoleWebUrl] = useState<string>('https://www.google.com');
+  const [roleWebDesc, setRoleWebDesc] = useState<string>('ir a la seccion IA');
+  const [roleWebGov, setRoleWebGov] = useState<boolean>(true);
+  const [roleWebEngine, setRoleWebEngine] = useState<WebBrowserEngine>('auto');
   const [playbookDraft, setPlaybookDraft] = useState<string>('');
   const [savingPlaybook, setSavingPlaybook] = useState<boolean>(false);
   const [playbookSavedNote, setPlaybookSavedNote] = useState<string | null>(null);
@@ -108,22 +139,44 @@ export function LabMarketAndOrg({
   useEffect(() => {
     const cur = lab.defaultModel || lab.orgChart[0]?.assignedModel || 'gemini-4-hydrogen';
     setDefaultModelDraft(cur);
-    if (!KNOWN_MODEL_VALUES.has(cur) && !isLocalModelId(cur)) {
+    if (!KNOWN_MODEL_VALUES.has(cur) && !isLocalModelId(cur) && !isWebModelId(cur)) {
       setCustomDefaultMode(true);
       setCustomDefaultInput(cur);
+    } else {
+      setCustomDefaultMode(false);
     }
-  }, [lab.defaultModel, lab.id]);
+    const resolvedDefWeb = resolveDefaultWebConfigForModel(cur, lab.defaultWebLlmConfig);
+    setDefaultWebUrl(resolvedDefWeb.url);
+    setDefaultWebDesc(resolvedDefWeb.description);
+    setDefaultWebGov(resolvedDefWeb.computerGovernance !== false);
+    setDefaultWebEngine(resolvedDefWeb.browserEngine || 'auto');
+  }, [lab.defaultModel, lab.defaultWebLlmConfig, lab.id]);
 
   useEffect(() => {
     if (!selectedRole) return;
     const isCustom =
       !KNOWN_MODEL_VALUES.has(selectedRole.assignedModel) &&
-      !isLocalModelId(selectedRole.assignedModel);
+      !isLocalModelId(selectedRole.assignedModel) &&
+      !isWebModelId(selectedRole.assignedModel);
     setCustomRoleEditing(isCustom);
     setCustomRoleInput(isCustom ? selectedRole.assignedModel : '');
+    const resolvedRoleWeb = resolveDefaultWebConfigForModel(
+      selectedRole.assignedModel,
+      selectedRole.webLlmConfig || lab.defaultWebLlmConfig
+    );
+    setRoleWebUrl(resolvedRoleWeb.url);
+    setRoleWebDesc(resolvedRoleWeb.description);
+    setRoleWebGov(resolvedRoleWeb.computerGovernance !== false);
+    setRoleWebEngine(resolvedRoleWeb.browserEngine || 'auto');
     setPlaybookDraft(selectedRole.playbookMarkdown || '');
     setPlaybookSavedNote(null);
-  }, [selectedRole?.id, selectedRole?.assignedModel, selectedRole?.playbookMarkdown]);
+  }, [
+    selectedRole?.id,
+    selectedRole?.assignedModel,
+    selectedRole?.webLlmConfig,
+    selectedRole?.playbookMarkdown,
+    lab.defaultWebLlmConfig,
+  ]);
 
   const parallelPlan = useMemo(
     () => planParallelExecutionWaves(lab.orgChart),
@@ -190,10 +243,14 @@ export function LabMarketAndOrg({
     }
   };
 
-  const handleModelChange = async (roleId: string, model: ModelId) => {
+  const handleModelChange = async (
+    roleId: string,
+    model: ModelId,
+    webLlmConfig?: WebLlmConfig
+  ) => {
     setSavingRole(true);
     try {
-      await onUpdateRoleModel(roleId, model);
+      await onUpdateRoleModel(roleId, model, webLlmConfig);
     } finally {
       setSavingRole(false);
     }
@@ -207,7 +264,16 @@ export function LabMarketAndOrg({
     if (!targetModel) return;
     setApplyingDefault(true);
     try {
-      await onApplyDefaultModel(targetModel as ModelId, 'paralelo');
+      const webCfg = isWebModelId(targetModel)
+        ? {
+            url: defaultWebUrl.trim() || 'https://www.google.com',
+            description: defaultWebDesc.trim() || 'ir a la seccion IA',
+            presetId: targetModel,
+            computerGovernance: defaultWebGov,
+            browserEngine: defaultWebEngine,
+          }
+        : undefined;
+      await onApplyDefaultModel(targetModel as ModelId, 'paralelo', webCfg);
     } finally {
       setApplyingDefault(false);
     }
@@ -531,62 +597,131 @@ export function LabMarketAndOrg({
             </span>
           </div>
 
-          <form
-            onSubmit={handleApplyDefaultSubmit}
-            className="flex flex-wrap items-center gap-2.5"
-          >
-            <select
-              aria-label="Modelo LLM por defecto para todo el organigrama"
-              value={customDefaultMode ? '__custom_api__' : defaultModelDraft}
-              onChange={(e) => {
-                if (e.target.value === '__custom_api__') {
-                  setCustomDefaultMode(true);
-                } else {
-                  setCustomDefaultMode(false);
-                  setDefaultModelDraft(e.target.value);
+          <form onSubmit={handleApplyDefaultSubmit} className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                aria-label="Modelo LLM por defecto para todo el organigrama"
+                value={customDefaultMode ? '__custom_api__' : defaultModelDraft}
+                onChange={(e) => {
+                  if (e.target.value === '__custom_api__') {
+                    setCustomDefaultMode(true);
+                  } else {
+                    const nextVal = e.target.value;
+                    setCustomDefaultMode(false);
+                    setDefaultModelDraft(nextVal);
+                    if (isWebModelId(nextVal)) {
+                      const cfg = resolveDefaultWebConfigForModel(nextVal);
+                      setDefaultWebUrl(cfg.url);
+                      setDefaultWebDesc(cfg.description);
+                    }
+                  }
+                }}
+                className="flex-1 min-w-[230px] px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                <optgroup label="Modelos por API (paralelismo HTTP simultáneo)">
+                  {API_MODEL_PRESETS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                  <option value="__custom_api__">Otro modelo por API (ID personalizado)...</option>
+                </optgroup>
+                <optgroup label="Modelos Locales (llama-server --parallel 4)">
+                  {LOCAL_MODEL_PRESETS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Vía Web (Navegador + Gobernanza en Computador)">
+                  {WEB_MODEL_PRESETS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+
+              {customDefaultMode && (
+                <input
+                  type="text"
+                  aria-label="ID de modelo API personalizado por defecto"
+                  value={customDefaultInput}
+                  onChange={(e) => setCustomDefaultInput(e.target.value)}
+                  placeholder="Ej. gemini-2.5-flash-lite"
+                  className="w-52 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                />
+              )}
+
+              <button
+                type="submit"
+                disabled={
+                  applyingDefault || (customDefaultMode && !customDefaultInput.trim())
                 }
-              }}
-              className="flex-1 min-w-[230px] px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
-            >
-              <optgroup label="Modelos por API (paralelismo HTTP simultáneo)">
-                {API_MODEL_PRESETS.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-                <option value="__custom_api__">Otro modelo por API (ID personalizado)...</option>
-              </optgroup>
-              <optgroup label="Modelos Locales (llama-server --parallel 4)">
-                {LOCAL_MODEL_PRESETS.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
+                className="px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {applyingDefault
+                  ? 'Aplicando...'
+                  : `Aplicar por defecto a los ${lab.orgChart.length} puestos`}
+              </button>
+            </div>
 
-            {customDefaultMode && (
-              <input
-                type="text"
-                aria-label="ID de modelo API personalizado por defecto"
-                value={customDefaultInput}
-                onChange={(e) => setCustomDefaultInput(e.target.value)}
-                placeholder="Ej. gemini-2.5-flash-lite"
-                className="w-52 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
-              />
+            {!customDefaultMode && isWebModelId(defaultModelDraft) && (
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                <div className="md:col-span-3">
+                  <label htmlFor="org-default-web-url" className="block text-[11px] font-medium text-slate-600 mb-1">
+                    URL de página LLM
+                  </label>
+                  <input
+                    id="org-default-web-url"
+                    type="text"
+                    value={defaultWebUrl}
+                    onChange={(e) => setDefaultWebUrl(e.target.value)}
+                    placeholder="google.com"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div className="md:col-span-4">
+                  <label htmlFor="org-default-web-desc" className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Descripción (ej. ir a la seccion IA)
+                  </label>
+                  <input
+                    id="org-default-web-desc"
+                    type="text"
+                    value={defaultWebDesc}
+                    onChange={(e) => setDefaultWebDesc(e.target.value)}
+                    placeholder="ir a la seccion IA"
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label htmlFor="org-default-web-engine" className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Motor
+                  </label>
+                  <select
+                    id="org-default-web-engine"
+                    value={defaultWebEngine}
+                    onChange={(e) => setDefaultWebEngine(e.target.value as WebBrowserEngine)}
+                    className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="chromium">Chromium</option>
+                    <option value="firefox">Firefox</option>
+                  </select>
+                </div>
+                <div className="md:col-span-3 flex items-end pb-1">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={defaultWebGov}
+                      onChange={(e) => setDefaultWebGov(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600"
+                    />
+                    <span>Gobernanza PC</span>
+                  </label>
+                </div>
+              </div>
             )}
-
-            <button
-              type="submit"
-              disabled={
-                applyingDefault || (customDefaultMode && !customDefaultInput.trim())
-              }
-              className="px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-            >
-              {applyingDefault
-                ? 'Aplicando...'
-                : `Aplicar por defecto a los ${lab.orgChart.length} puestos`}
-            </button>
           </form>
 
           <div className="flex items-start gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
@@ -786,7 +921,9 @@ export function LabMarketAndOrg({
                       </div>
                       <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-slate-600">
                         <span className="truncate">{role.name}</span>
-                        <span className="shrink-0">{role.deliverablesCount} entr.</span>
+                        <span className="shrink-0">
+                          {role.employmentKind === 'temporal' ? 'Temporal' : 'Base'} · {role.deliverablesCount} entr.
+                        </span>
                       </div>
                       <div className="text-[10px] font-mono text-blue-700 truncate">
                         {role.assignedModel}
@@ -1166,7 +1303,8 @@ export function LabMarketAndOrg({
           <>
             <div className="space-y-1">
               <div className="text-xs font-mono text-slate-500">
-                {selectedRole.department} · Nivel {selectedRole.tier}
+                {selectedRole.department} · Nivel {selectedRole.tier} ·{' '}
+                {selectedRole.employmentKind === 'temporal' ? 'Temporal por tarea' : 'Empleado base'}
               </div>
               <h2 className="text-base font-semibold text-slate-900">
                 {selectedRole.title}
@@ -1185,20 +1323,28 @@ export function LabMarketAndOrg({
                   LLM asignado al puesto {savingRole ? '(guardando...)' : ''}
                 </label>
                 <span className="text-[11px] font-mono text-slate-500">
-                  {isLocalModelId(selectedRole.assignedModel) ? 'Local llama-server' : 'Vía API'}
+                  {isWebModelId(selectedRole.assignedModel)
+                    ? 'Vía Web + PC'
+                    : isLocalModelId(selectedRole.assignedModel)
+                      ? 'Local llama-server'
+                      : 'Vía API'}
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg text-xs">
+              <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg text-xs">
                 <button
                   type="button"
                   onClick={() => {
-                    if (isLocalModelId(selectedRole.assignedModel)) {
+                    if (
+                      isLocalModelId(selectedRole.assignedModel) ||
+                      isWebModelId(selectedRole.assignedModel)
+                    ) {
                       handleModelChange(selectedRole.id, 'gemini-4-hydrogen');
                     }
                   }}
                   className={`py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
-                    !isLocalModelId(selectedRole.assignedModel)
+                    !isLocalModelId(selectedRole.assignedModel) &&
+                    !isWebModelId(selectedRole.assignedModel)
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
@@ -1220,9 +1366,134 @@ export function LabMarketAndOrg({
                 >
                   Modelo Local
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isWebModelId(selectedRole.assignedModel)) {
+                      const cfg = resolveDefaultWebConfigForModel(
+                        'web-google-ia',
+                        selectedRole.webLlmConfig
+                      );
+                      handleModelChange(selectedRole.id, 'web-google-ia', cfg);
+                    }
+                  }}
+                  className={`py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                    isWebModelId(selectedRole.assignedModel)
+                      ? 'bg-white text-blue-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Vía Web
+                </button>
               </div>
 
-              {!isLocalModelId(selectedRole.assignedModel) ? (
+              {isWebModelId(selectedRole.assignedModel) ? (
+                <div className="space-y-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <select
+                    id="role-model-select"
+                    value={selectedRole.assignedModel}
+                    disabled={savingRole}
+                    onChange={(e) => {
+                      const presetVal = e.target.value as ModelId;
+                      const cfg = resolveDefaultWebConfigForModel(presetVal);
+                      setRoleWebUrl(cfg.url);
+                      setRoleWebDesc(cfg.description);
+                      handleModelChange(selectedRole.id, presetVal, {
+                        ...cfg,
+                        computerGovernance: roleWebGov,
+                      });
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  >
+                    {WEB_MODEL_PRESETS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div>
+                    <label
+                      htmlFor="role-web-url"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      URL (ej. google.com)
+                    </label>
+                    <input
+                      id="role-web-url"
+                      type="text"
+                      value={roleWebUrl}
+                      onChange={(e) => setRoleWebUrl(e.target.value)}
+                      placeholder="google.com"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="role-web-description"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Descripción (ej. ir a la seccion IA)
+                    </label>
+                    <input
+                      id="role-web-description"
+                      type="text"
+                      value={roleWebDesc}
+                      onChange={(e) => setRoleWebDesc(e.target.value)}
+                      placeholder="ir a la seccion IA"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="role-web-engine"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Motor navegador
+                    </label>
+                    <select
+                      id="role-web-engine"
+                      value={roleWebEngine}
+                      onChange={(e) => setRoleWebEngine(e.target.value as WebBrowserEngine)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="chromium">Chromium</option>
+                      <option value="firefox">Firefox</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={roleWebGov}
+                        onChange={(e) => setRoleWebGov(e.target.checked)}
+                        className="rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Gobernanza PC</span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={savingRole}
+                      onClick={() =>
+                        handleModelChange(selectedRole.id, selectedRole.assignedModel, {
+                          url: roleWebUrl.trim() || 'https://www.google.com',
+                          description: roleWebDesc.trim() || 'ir a la seccion IA',
+                          presetId: selectedRole.assignedModel,
+                          computerGovernance: roleWebGov,
+                          browserEngine: roleWebEngine,
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      Guardar Web
+                    </button>
+                  </div>
+                </div>
+              ) : !isLocalModelId(selectedRole.assignedModel) ? (
                 <div className="space-y-2">
                   <select
                     id="role-model-select"
